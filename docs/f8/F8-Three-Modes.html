@@ -1,0 +1,168 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>F8 · 渲染缓冲面板交互示意</title>
+<style>
+*{box-sizing:border-box}body{background:#090e13;color:#e7edf3;font:14px/1.5 "Microsoft YaHei UI",system-ui,sans-serif;margin:0}main{max-width:1400px;margin:auto;padding:13px;--muted:#a6b6c5;--hi:#f7df79;--green:#90f1d0}header,footer,.tab,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:7px;flex-wrap:wrap}header{margin:0 0 10px}button,select{color:inherit;border:1px solid #334655;background:#14202a;border-radius:4px;padding:6px 11px;font:inherit;cursor:pointer}button:focus-visible,select:focus-visible{outline:2px solid var(--hi);outline-offset:1px}button:hover{border-color:#92b6ce}button[aria-pressed="true"]{color:var(--green);background:#16312f;border-color:#5eaf9b}button:disabled{opacity:.4;cursor:default}#switch{font:700 15px Consolas,monospace;padding:7px 11px}h1{margin:0 3px;font-size:17px}small,.sub{color:var(--muted);font-size:12px}.sim{color:#ffd889;font-size:12px}#frame{position:relative;isolation:isolate;aspect-ratio:16/9;background:#080d12;container-type:inline-size;box-shadow:0 0 0 1px #34404d;overflow:hidden}
+#frame.grid{display:grid;grid-template:repeat(4,minmax(0,1fr))/repeat(4,minmax(0,1fr));gap:3px}.cell{padding:0;position:relative;min-width:0;overflow:hidden;border:0;display:block;border-radius:0;background:#0f181f;text-align:left}.metric{position:absolute;left:.6cqw;top:.55cqw;font:600 clamp(10px,1.05cqw,15px) Consolas,monospace;color:#fff;background:#091322cf;padding:2px 5px;border-left:2px solid #8ee8d1}.cell:hover:after,.cell:focus-visible:after{content:"";position:absolute;inset:0;border:2px solid var(--hi);pointer-events:none}.cell canvas{display:block;width:100%;height:100%}.center{grid-area:2/2/4/4}.label{position:absolute;bottom:0;left:0;right:0;display:flex;align-items:end;justify-content:space-between;background:linear-gradient(transparent,#03080fda 63%,#03080fef);padding:2cqw .65cqw .4cqw;line-height:1.35;font-size:clamp(10px,1.22cqw,17px);color:var(--hi);font-weight:650;text-shadow:0 1px 3px #000}.label i{font:500 clamp(9px,1.08cqw,15px) Consolas,monospace;color:#fff}.center .label{color:#fff}.ret{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:12px;height:12px;border:1px solid white;box-shadow:0 0 0 1px #0009;border-radius:50%}.one,.off,.rail{display:flex}.one .cell,.off .cell,.rail .center{width:100%;height:100%}.rail nav{position:absolute;right:1%;top:2%;width:23%;height:96%;display:grid;grid-template-rows:repeat(4,1fr);gap:.4cqw;background:#08101bd0;border:2px solid #08101b}.rail .label{font-size:clamp(9px,1.15cqw,16px)}.rail .label i{display:none}.rail .center .label{right:25%}.one .label{font-size:clamp(15px,2cqw,20px);padding:4cqw 1.5cqw 1cqw}.one .label i{font-size:clamp(12px,1.55cqw,18px)}.flag{position:absolute;left:1cqw;top:1cqw;z-index:2;pointer-events:none;font:600 clamp(10px,1.28cqw,17px) "Microsoft YaHei UI";color:white;letter-spacing:.05em;padding:.4cqw .75cqw;background:#0b131ed9;border-left:3px solid #8feacb}
+#info{margin-top:12px;border:1px solid #263744;background:#121c25;padding:12px 14px;border-radius:4px;min-height:90px}strong{color:var(--green)}#hint{margin:6px 0 0;color:#c7d4df}footer{font-size:12px;color:#abbcca;padding:10px 0 0}#reset{font-size:12px}#railgroup{margin:8px 0;justify-content:flex-end}#railgroup[hidden]{display:none}.badge{border:1px solid #3d5667;color:#b8cee0;padding:1px 6px;font-size:12px;border-radius:3px}#pick{display:flex;gap:6px;align-items:center}#pick select{max-width:150px}
+@media(max-width:740px){main{padding:8px}h1{font-size:15px}header,.tab{gap:5px}button,select{font-size:12px;padding:5px 7px}.label i{display:none}.cell .label{padding:2cqw .55cqw .3cqw}.one .label i{display:block}#info{font-size:13px}#frame.grid{gap:2px}.sub,.sim{font-size:11px}.ret{width:8px;height:8px}}
+@media(max-width:460px){.metric{font-size:8px;padding:0 2px}.rail .metric{display:none}.cell .label,.rail .label{font-size:9px}.one .label{font-size:13px}#railgroup button{padding:4px}#info{padding:10px}.flag{font-size:9px}#info .line{gap:5px}header .tab:first-child{width:100%;justify-content:flex-start}.sim{margin-left:auto}}
+#chooser{position:absolute;left:1cqw;top:1cqw;z-index:3;max-height:calc(100% - 2cqw);display:flex;flex-direction:column;width:clamp(145px,21cqw,246px);background:#0a131df5;border:1px solid #536575;box-shadow:0 7px 25px #02080d55;border-radius:5px;overflow:hidden}
+#fold{flex:none;color:#dcfff2;display:flex;align-items:center;justify-content:space-between;border:0;border-radius:0;background:#223544;font-size:clamp(12px,1.35cqw,16px);font-weight:600;padding:.65cqw .95cqw}
+#fold span{color:#9ad7c4;font-size:12px}#chooser.folded{width:auto}#chooser.folded #fold{gap:9px}#options{overflow:auto;scrollbar-width:thin;scrollbar-color:#4a6577 #15212d;padding:.35cqw 0 .55cqw}#options button{display:flex;align-items:center;width:100%;padding:.44cqw .75cqw;gap:.75cqw;text-align:left;border-radius:0;border:0;background:transparent;color:#dbe5e9;font-size:clamp(12px,1.28cqw,17px)}#options b{font:500 clamp(10px,1.11cqw,14px) Consolas,monospace;color:#8296a7}#options button[aria-pressed="true"]{color:#adffe4;background:#1f4542;box-shadow:inset 3px 0 #92f3d4}#options button[aria-pressed="true"] b{color:#92f3d4}#options button[aria-pressed="true"]:after{content:'●';margin-left:auto;font-size:.68em}#options button:hover{background:#345060}#options button:focus-visible{outline-offset:-2px}#options h2{color:#91a6b6;font-size:clamp(10px,1.05cqw,13px);margin:.4cqw .75cqw .18cqw;line-height:1.4;font-weight:500;display:flex;align-items:center;gap:.8em}#options h2:after{content:"";flex:1;height:1px;background:#394651}
+.one .flag{left:auto;right:1cqw}.one:has(#chooser:not(.folded)) .label{padding-left:max(24cqw,160px)}.one .cell{cursor:default}.one .cell:hover:after{display:none}
+@media(max-width:600px){.one:has(#chooser:not(.folded)) .label i{display:none}#options button{padding:5px 8px}#options h2{margin:4px 8px}#fold{padding:5px 8px}}
+</style><main>
+<header><div class="tab"><button id="switch" title="开关面板">F8</button><h1>渲染缓冲</h1><span class="sim">设计示意 · 模拟数据</span></div>
+<div class="tab"><button id="grid">4×4 总览</button><button id="rail">右侧悬浮</button><button id="solo">全屏单项</button><button id="back">返回</button></div></header>
+<div id="frame"></div>
+<nav id="railgroup" hidden><small>侧栏分组</small><button>几何</button><button>材质</button><button>光照</button></nav>
+<div id="info"><div class="line"><strong id="title"></strong><div id="pick"><label class="sub" for="distance">示例机位</label><select id="distance"><option value="0">近景 · 18 m</option><option value="1" selected>中景 · 64 m</option><option value="2">远景 · 145 m</option></select></div></div><p id="hint"></p></div>
+<footer><span>F8 开关　·　M 收放菜单　·　← → 切换　·　Esc 返回</span><button id="reset">重置示意</button></footer>
+</main><script>
+const $=s=>document.getElementById(s);
+let cam=1,mode='grid',group=0,focus=0,open=true,lastItem=1,expanded=true;
+let names=['最终画面','Mesh LOD','HLOD 代理','植被 LOD','线性深度','基础色','世界法线','粗糙度','着色模型','间接漫反射','反射贡献','GI 探针','阴影'];
+const data=()=>['湖畔站 · 机位 0'+(cam+1),['18 m · LOD 0','64 m · LOD 1','145 m · Proxy'][cam],['110–114m','110–114m','C07 · 145m'][cam],['LOD 0','LOD 2','Billboard'][cam],'0 – 200 m','Base Color','Normal WS','Roughness','Shading Model','Diffuse GI','Specular','Probe Grid','Shadow'];
+function hints(){return ['以湖畔建筑群为例。切换机位查看换模、代理接管和植被替身。中间是最终画面，点击任意小图检查同一机位。',[
+'建筑主体距离 18 m，LOD 0，主视图 12,000 个三角形。示意规则为 40 m 进入下一级。',
+'建筑主体距离 64 m，LOD 1，主视图 6,000 个三角形。示例阈值为 40 m 和 90 m，实测要同时显示屏占比与触发依据。',
+'建筑群已由 C07 代理接管。源网格当前不绘制，面数按整个代理簇统计。'][cam],
+'示例簇 C07　·　远离时 110–114 m 过渡，靠近时 106–102 m 还原。'+(cam===2?'代理提交 800 个三角形。':'当前显示源对象，黄色虚线标示簇范围。'),
+['近处松树使用 LOD 0。主视图与阴影 LOD 分别记录。','中景林带使用 LOD 2，前景松树单独着色。示例淡出区间 85–95 m。','远景林带切换为平面替身，超出草丛剔除距离。'][cam],
+'按视空间 Z 显示近亮远暗。轴向深度与到对象参考点的距离分开，天空显示为无效值。','去除直接光、阴影和反射后的基础色示意。核查植被色差与材质纹理。','方向映射到 RGB。观察屋顶折面、墙面接缝和树叶法线。','黑色更光滑，白色更粗糙。对照湖面、屋顶和玻璃的反射贡献。','青色为常规受光，绿色为植被，紫色为水面。质量等级与着色模型分开。','只看间接漫反射的示意。重点检查屋檐下、背光墙面与树冠底部。AO、直接光及自发光应能独立查看。','高亮部分表示镜面反射贡献。实机应另看屏幕追踪、场景追踪、环境回退和未命中状态。','球形标记为世界空间探针示意。蓝色为冷色入射，暖黄为反弹光，红圈表示无效探针。屏幕探针需单独切换。','查看阴影遮蔽范围。应能继续查看投射物、级联与缓存更新状态。']}
+function paint(c,id){
+const g=c.getContext('2d');g.scale(c.width/640,c.height/360);
+const flat=['#8bc1da','#17212b','#1d2734','#101d28','#090f16','#242934','#242734','#0c1119','#181e27','#0d172a','#060b15','#233043','#cfd3db'];
+const cat=(a)=>a[id]||'#202632';
+function rect(x,y,w,h,color){g.fillStyle=color;g.fillRect(x,y,w,h)}
+function grad(x,y,end,stop){let l=g.createLinearGradient(x,y,x,end);stop.forEach((s,i)=>l.addColorStop(i/(stop.length-1),s));return l}
+function poly(a,color,edge){g.beginPath();g.moveTo(a[0],a[1]);for(let n=2;n<a.length;n+=2)g.lineTo(a[n],a[n+1]);g.closePath();g.fillStyle=color;g.fill();if(edge){g.strokeStyle=edge;g.lineWidth=1.8;g.stroke()}}
+function circle(x,y,r,color,edge){g.fillStyle=color;g.beginPath();g.arc(x,y,r,0,7);g.fill();if(edge){g.lineWidth=2;g.strokeStyle=edge;g.stroke()}}
+let seed=941;function rnd(){seed=(seed*1664525+1013904223)>>>0;return seed/4294967296}
+const shade=(a)=>cat(a.split(' ')).replace(/^([0-9a-f]{6})$/,'#$1');
+function dim(f){g.save();g.globalAlpha*=f}
+function restore(){g.restore()}
+const depth=t=>'rgb('+[t,t,t].join(',')+')';
+rect(0,0,640,360,id===0?grad(0,0,189,['#4588af','#b5dadd','#ffe6bd']):flat[id]);
+if(id===0){circle(460,69,31,'#fff4d1');dim(.6);for(let i=0;i<14;i++){const x=rnd()*610,y=rnd()*80+20;poly([x,y,x+25,y-4,x+50,y-4,x+85,y,x+35,y+2],'#e5f1e9')}restore()}
+const distant=shade('789eac 333b52 303d50 192730 181818 70675e 7940ab 9e9e9e 3dc8cd 1b2639 0a1017 354759 f6f7f5');
+poly([0,120,45,66,70,84,159,31,231,97,268,74,311,99,350,69,380,99,405,86,440,123,530,55,575,96,608,75,640,95,640,255,0,255],distant);
+poly([95,78,159,31,231,97,175,65,166,83,148,61,132,78,128,65],shade('d0dfdc 333b52 303d50 192730 181818 b2b1a8 5050a5 e9e9e9 3dc8cd 3a4558 0a1017 5e6c78 ffffff'));
+poly([0,95,85,135,144,102,245,149,310,125,407,130,442,148,540,101,600,119,640,104,640,245,0,245],shade('547783 3c4870 33465a 132329 252525 50605a 9670fa c2c2c2 2abcc0 192937 0f151f 415966 ecece9'));
+const pine=(x,y,s,level)=>{
+ g.save();g.translate(x,y);g.scale(s,s);
+ let col=level===0?'#6ae490':level===1?'#f5d074':level===2?'#ec9167':'#a78ade';
+ let body=cat([['#1b4a45','#306158','#406e63','#486f69'][level],'#384f62','#273447',col,depth([221,140,83,48][level]),'#568544','#71c99c','#cacaca','#75e37a','#1b3741','#0b141f','#1e3942','#6f7981']);
+ let side=cat([['#2d7155','#4a8760','#719864','#6b9375'][level],'#324051','#273447',col,body,'#679047','#bf9bfa','#cfcfcf','#75e37a','#454b3d','#0c1520','#374f4a','#e5e8e0']);
+ rect(-2,-33,4,33,id===0?'#5a4c3c':body);
+ if(level===3&&cam===2){poly([-30,-6,0,-112,27,-6],body)}
+ else for(let k=0;k<4;k++){const b=-7-19*k,w=31-5*k,h=47;
+ poly([0,b-h,w*.6,b-19,w*.42,b-20,w,b-4,w*.67,b-6,w*.85,b+1,0,b-3,-w,b+1,-w*.73,b-10,-w*.97,b-8,-w*.5,b-22,-w*.63,b-21],body);
+ poly([0,b-h,w*.56,b-19,w*.34,b-22,w,b-4,7,b-10,0,b-5,3,b-18,-3,b-15],side)}
+ restore()
+};
+const fac=[1.27,1,.64][cam],proxy=cam===2;
+function shore(){
+ for(let i=0;i<54;i++)pine(rnd()*660-9,186+rnd()*14,.23+rnd()*.47,3);
+ poly([0,188,135,174,337,198,598,175,640,192,640,236,0,236],shade('49685a 354552 36444b 202b34 676767 6d7442 7eeeff c6c6c6 39c9cf 30332a 101722 314936 787d81'));
+ for(let i=0;i<18;i++){const x=i<9?rnd()*226:424+rnd()*213;pine(x,202+rnd()*20,.52+rnd()*.86,cam===2?3:cam===1?2:1)}
+ g.save();g.translate(320,209);g.scale(fac,fac);g.translate(-320,-209);
+ const lc=['#5ee4a3','#ffd16d','#bf93ff'][cam],hc=proxy?'#b484f5':'#61cad6',wall=cat(['#c57542',lc,hc,'#354049',depth([204,146,86][cam]),'#bd6e42','#9f7af9','#acacac','#38cbd4','#936341','#1a3142','#594943','#f1f1ef']);
+ const dark=cat(['#7b402b',lc,hc,'#303d48',wall,'#a65732','#4379e4','#bebebe','#38cbd4','#5c4350','#152234','#392f31','#71777a']);
+ const roof=cat(['#374951',lc,hc,'#33404a',wall,'#445260','#84dfd7','#666666','#38cbd4','#475068','#202e43','#343e49','#fffdf5']);
+ const glass=cat(['#223b47',lc,hc,'#33404a',wall,'#203849','#9f7af9','#161616','#38cbd4','#27243a','#b4eaff','#132334','#c6ccd1']);
+ function lodge(x,y,s){g.save();g.translate(x,y);g.scale(s,s);
+ rect(0,-60,143,60,wall);poly([0,0,-42,-15,-42,-68,-19,-102,0,-60],dark);
+ poly([-19,-102,124,-102,151,-57,-3,-57],roof);
+ poly([-49,-64,-20,-103,-15,-99,-41,-61],wall);
+ rect(-5,-60,158,6,dark);
+ if(!proxy){rect(84,-117,12,27,dark);rect(82,-119,16,4,roof);
+ for(let i=0;i<12;i++)rect(i*12+4,-54,1,53,dark);
+ for(let i=0;i<6;i++)rect(5+i*23,-45,19,32,glass);
+ for(let i=0;i<6;i++)rect(5+i*23,-45,19,4,id===0?'#e4b975':glass);
+ rect(-35,-52,23,37,glass);rect(1,-14,142,4,dark)}
+ else rect(6,-45,130,29,glass);
+ rect(-6,-4,159,6,roof);restore()}
+ lodge(200,206,.64);lodge(356,202,.76);lodge(256,217,1);
+ if(id===2){g.strokeStyle='#ffda73';g.lineWidth=3;g.setLineDash([8,4]);g.strokeRect(145,79,335,146);g.setLineDash([])}
+ restore()
+}
+shore();
+const water=cat([grad(0,216,352,['#69a5a4','#336e79','#153e56']),'#283344','#1b2531','#17222b',grad(0,221,360,['#929292','#ffffff']),'#1d4858','#80ff80','#171717','#bd82f3','#182941',grad(0,220,360,['#87b6c9','#203548']),'#182835','#e4e4e4']);
+rect(0,224,640,136,water);
+if(id===0||id===10){
+ g.save();g.beginPath();g.rect(0,224,640,136);g.clip();g.translate(0,224*1.86);g.scale(1,-.86);g.globalAlpha=id===0?.53:.92;shore();restore();
+ for(let i=0;i<175;i++){dim(rnd()*.35);rect(rnd()*640,225+rnd()*135,3+rnd()*42,1+rnd()*1.7,i%2?'#a9dfdb':'#113346');restore()}
+}
+const bank=shade('293f39 26313c 192534 273430 eeeeee 485536 84cfaa dbdbdb 61cd84 132023 07090e 263831 555c68');
+poly([0,207,60,218,83,248,182,262,124,275,0,294],bank);poly([640,170,572,202,529,250,462,261,524,278,640,293],bank);
+poly([0,242,184,307,235,333,415,340,534,304,640,279,640,360,0,360],bank);
+for(const [x,y,s] of [[596,247,2.1],[532,236,1.5],[110,240,1.2],[45,266,2.5],[157,258,1.04],[627,261,1.8]])pine(x,y,s,cam===0?0:cam===1?1:2);
+for(let i=0;i<90;i++){let x=rnd()*640,y=302+Math.min(x,640-x)*.19+rnd()*40;if(y>356)continue;let h=4+rnd()*18;poly([x-4,y,x-7,y-h,x,y-h*.3,x+4,y-h*1.2,x+5,y],id===0?(i%5?'#498353':'#d39648'):id===3?'#8de181':bank)}
+if(id===11){
+ for(let l=0;l<3;l++)for(let i=0;i<9;i++){let x=94+i*57-l*8,y=108+l*60+Math.sin(i*.6)*5;
+ if(l===1&&i===4){circle(x,y,12,'#49273c','#ff6469');g.fillStyle='#ffb898';g.font='bold 15px Arial';g.fillText('!',x-2,y+5);continue}
+ let v=g.createRadialGradient(x-4,y-5,1,x,y,13);v.addColorStop(0,'#fff6c7');v.addColorStop(.5,i>2&&i<6?'#ffc579':'#69dfed');v.addColorStop(1,'#263752');circle(x,y,12,v,'#b1ddd9')}
+}
+}
+function switchItem(id,preserveFocus=false){
+ const pane=$('options'),y=pane?pane.scrollTop:0;
+ focus=id;lastItem=id;open=true;render();
+ if($('options')){
+    $('options').scrollTop=y;
+    let active=$('options').querySelector('[aria-pressed="true"]');
+    if(preserveFocus)active.focus({preventScroll:true});
+    let rect=active.getBoundingClientRect(),area=$('options').getBoundingClientRect();
+    if(rect.bottom>area.bottom)$('options').scrollTop+=rect.bottom-area.bottom+6;
+    if(rect.top<area.top)$('options').scrollTop+=rect.top-area.top-6;
+ }
+}
+function foldMenu(){
+ const keyboard=document.activeElement?.closest('#chooser');expanded=!expanded;switchItem(focus);
+ if(keyboard)$('fold').focus({preventScroll:true})
+}
+function addMenu(box){
+ const side=document.createElement('aside');side.id='chooser';side.setAttribute('aria-label','选择缓冲');if(!expanded)side.classList.add('folded');
+ const fold=document.createElement('button');fold.id='fold';fold.innerHTML=expanded?'缓冲列表<span>‹ 收起</span>':'☰ 缓冲<span>展开</span>';fold.setAttribute('aria-expanded',expanded);fold.onclick=foldMenu;side.appendChild(fold);
+ if(expanded){
+ const list=document.createElement('div');list.id='options';
+ for(let i=1;i<=12;i++){
+ if((i-1)%4===0){let h=document.createElement('h2');h.textContent=['几何与植被','G-Buffer 与材质','光照与反射'][(i-1)/4];list.appendChild(h)}
+ let b=document.createElement('button');b.innerHTML='<b>'+String(i).padStart(2,'0')+'</b>'+names[i];b.setAttribute('aria-pressed',focus===i);b.onclick=ev=>switchItem(i,ev.detail===0);list.appendChild(b)}
+ side.appendChild(list)}
+ box.appendChild(side);
+}
+function render(){
+ let box=$('frame');box.replaceChildren();box.className=!open?'off':focus?'one':mode;
+ $('switch').setAttribute('aria-pressed',open);$('switch').setAttribute('aria-label',open?'F8 隐藏面板':'F8 显示面板');
+ $('grid').setAttribute('aria-pressed',open&&!focus&&mode==='grid');$('rail').setAttribute('aria-pressed',open&&!focus&&mode==='rail');
+ $('solo').setAttribute('aria-pressed',open&&!!focus);$('back').disabled=!open||!focus;$('railgroup').hidden=!open||!!focus||mode!=='rail';$('distance').value=cam;
+ const tile=(id,parent,center=false)=>{
+  let button=document.createElement(id&&!focus?'button':'div');button.className='cell'+(center?' center':'');
+  const canvas=document.createElement('canvas');canvas.width=center||focus?1280:640;canvas.height=canvas.width*9/16;paint(canvas,id);button.appendChild(canvas);
+  if(open){let s=document.createElement('span');s.className='label';s.innerHTML=names[id]+'<i>'+data()[id]+'</i>';button.appendChild(s)}
+  if(id>0&&id<=3&&!focus){
+ let a=document.createElement('span');a.className='metric';a.textContent=[null,['18 m / LOD 0','64 m / LOD 1','145 m / Proxy'][cam],cam===2?'C07 / 145 m':'110 – 114 m',['LOD 0','LOD 2','Billboard'][cam]][id];squash(button);button.appendChild(a)
+ }
+ function squash(el){el.querySelector('i').textContent=id===1?['12k','6k','800'][cam]:id===2?(cam===2?'Proxy':'Source'):'Pine'}
+ if(id){button.setAttribute('aria-label',names[id]);if(!focus)button.onclick=()=>{expanded=true;switchItem(id)}}
+  if(center&&open){let k=document.createElement('span');k.className='ret';button.appendChild(k)}
+  parent.appendChild(button);
+ }
+ if(!open)tile(0,box);else if(focus)tile(focus,box);
+ else if(mode==='grid'){tile(0,box,true);for(let i=1;i<=12;i++)tile(i,box)}
+ else{tile(0,box,true);let right=document.createElement('nav');box.appendChild(right);for(let i=1;i<=4;i++)tile(group*4+i,right)}
+ if(open&&focus)addMenu(box);if(focus||!open){let flag=document.createElement('div');flag.className='flag';flag.textContent=open?'单项预览   /   '+focus+' / 12':'面板已隐藏  ·  F8 打开';box.appendChild(flag)}
+ Array.from($('railgroup').querySelectorAll('button')).forEach((b,i)=>{b.setAttribute('aria-pressed',group===i);b.onclick=()=>{group=i;render()}});
+ $('title').textContent=open?(focus?names[focus]+'  /  '+data()[focus]:mode==='grid'?'常用缓冲 · 12 项':'侧栏 · '+['几何','材质','光照'][group]):'场景预览';
+ $('hint').textContent=!open?'面板已收起。点击上方 F8 可再次打开。本示意仅演示界面与虚构场景。':focus?hints()[focus]:mode==='grid'?hints()[0]:'保留大部分游戏视野。在下方切换组别，点击右侧缩略图放大，按 Esc 返回原分组。';
+}
+$('solo').onclick=()=>{expanded=true;switchItem(lastItem)};
+$('switch').onclick=()=>{open=!open;if(open&&focus)switchItem(lastItem);else render()};$('back').onclick=()=>{focus=0;render()};$('reset').onclick=()=>{open=true;mode='grid';focus=0;cam=1;group=0;lastItem=1;expanded=true;render()};$('distance').onchange=e=>{cam=+e.target.value;if(open&&focus)switchItem(lastItem);else render()};
+for(let m of ['grid','rail'])$(m).onclick=()=>{focus=0;open=true;mode=m;render()};
+addEventListener('keydown',e=>{if(e.repeat)return;if(e.key==='F8'){e.preventDefault();$('switch').click();return}
+ if(!open||e.target.tagName==='SELECT')return;
+ if(e.key.toLowerCase()==='m'&&focus&&!e.altKey&&!e.ctrlKey&&!e.metaKey){foldMenu();return}
+ if(e.key==='Escape'){if(focus)$('back').click();else $('switch').click()}
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();switchItem(focus?1+(focus-1+(e.key==='ArrowLeft'?11:1))%12:(e.key==='ArrowLeft'?12:1),!!document.activeElement?.closest('#options'))}
+});render();
+</script></html>

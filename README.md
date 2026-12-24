@@ -1,5 +1,7 @@
 # 缓冲显示与本地材质测试
 
+**F8 面板设计**　[三种布局、12 个常用视图和验收标准](docs/f8/README.md) · [交互原型](docs/f8/F8-Three-Modes.html)（下载后本地打开，使用模拟数据）。现有 V4 叠加仍使用 F9。
+
 ## V4 · COD HQ 实时最终画面（外部捕获 + 代理帧号）
 
 先用 Steam 启动 COD HQ 并进入主菜单，再双击 [Open_COD_Live.cmd](Open_COD_Live.cmd)。它会同时启动外部捕获主机、游戏内叠加预览、独立配置（`studio/profile_cod`）的 qTinecmaTool 预览和本机 HTML 查看器；关闭预览后主机、叠加与本地服务自动停止。只要游戏内叠加和捕获主机可用 [Open_COD_Overlay.cmd](Open_COD_Overlay.cmd)；只用 HTML 时可单独运行 `python studio_web.py`（设 `MATERIAL_STUDIO_SOURCE=cod`）。
