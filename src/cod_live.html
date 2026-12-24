@@ -1,0 +1,90 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>COD HQ · 实时缓冲显示</title><style>/*STYLE*/
+#state{color:var(--accent)}.bar{font-size:14px}.stage{width:100%;max-width:none}
+#image{width:100%;height:auto;display:block}
+#pause[aria-pressed=true]{color:#ffdf86}.actions{flex-wrap:wrap}.foot{line-height:1.9}#value{min-height:0}
+#banner{display:none;margin:0 0 10px;padding:8px 12px;border:1px solid #ff9b6a;border-radius:6px;color:#ffcfae;background:rgba(60,22,10,.35)}
+#banner.on{display:block}
+</style><header><h1>缓冲显示 <code class="key">COD HQ　/　TINECMATOOL 代理 + 外部窗口捕获</code></h1>
+<div class="actions"><code id="state">等待首帧</code><button id="pause" aria-pressed="false">暂停</button><button id="back">返回总览　0</button></div></header>
+<main><aside><div class="search"><input id="search" type="search" autocomplete="off" placeholder="搜索通道或英文名" aria-label="搜索通道"></div><div id="list"></div>
+<div class="foot">COD HQ 最终画面（实时）<br>客户端帧号来自 DXGI 代理解析<br>外围 23 项：真实捕获（RDC 单帧，非实时）+ 实时推导（基于当前最终图像）<br>真实捕获来自引擎资源；其余为推导</div></aside>
+<article><div class="head"><h2><span id="name"></span><code id="english"></code></h2><nav><button id="prev">←</button><button id="next">→</button></nav></div>
+<div id="banner"></div>
+<div class="stage"><canvas id="image" width="960" height="544"></canvas></div>
+<div class="bar"><span id="hint"></span><code id="value">移动指针查看显示值</code></div>
+<div class="panel"><section><div class="label">输入</div><b id="inputSource">COD HQ 实时画面（外部窗口捕获）</b><p id="inputNote">像素来自桌面合成捕获；客户端帧号由游戏内 DXGI 代理的 Present 计数提供。视觉通道由当前实时最终图像实时推导，画面内标注“实时推导”；并非引擎 GBuffer 原始通道。</p></section><section><div class="label">显示范围</div><b id="desc"></b><p>未取得实时推导输入的通道会显示“等待实时推导”。</p></section></div></article></main>
+<script>
+const m=/*META*/, live=/*LIVEMETA*/, $=s=>document.getElementById(s), image=$('image'),ctx=image.getContext('2d',{willReadFrequently:true});
+let channel=0, paused=false, generation=0, pointer=null, serial=0, status={live:false};
+function channelInfo(i){
+ if(i===4)return ['COD HQ 最终图像 · 实时外部窗口捕获','实时最终交换链画面（含 UI）。像素来自外部窗口捕获，客户端帧号来自游戏内 DXGI 代理 Present 计数提供。'];
+ if(i===0)return ['中心：实时最终图像；外围格：真实捕获 + 实时推导','真实捕获项来自 RDC 单帧引擎资源（非实时）；其余通道由当前实时最终图像实时推导并标注“实时推导”。'];
+ if(live.real&&live.real[i])return ['真实捕获 · '+live.title[i]+(live.real_frame?' · RDC 帧 #'+live.real_frame:''), live.note[i]||'来自 RDC 单帧引擎资源，非实时。'];
+ if(live.derived[i])return ['实时推导 · 基于当前最终图像（非引擎 GBuffer） · '+live.title[i], live.note[i]||'由当前实时最终图像推导，不是引擎通道原始数据。'];
+ return ['待定位 · 尚无 COD HQ 输入','该通道暂无实时输入。'];
+}
+const buttons=m.names.map((name,i)=>{
+ const b=document.createElement('button'); b.className='choice';
+ const isReal=!!(live.real&&live.real[i]);
+ const kind=(i===4)?'实时':(i===0?'总览':(isReal?'真实':(live.derived[i]?'推导':'待定位')));
+ const tag=(i===0)?'4 × 4':(i===4?'实时':(isReal?'真实':(live.derived[i]?'推导':'待定位')));
+ b.innerHTML='<small>'+String(i).padStart(2,'0')+'</small><span>'+name+'</span><span class="tag" data-kind="'+kind+'">'+tag+'</span>';
+ b.onclick=()=>select(i);$('list').appendChild(b);return b;
+});
+function select(i){
+ channel=(i+25)%25;generation++;buttons.forEach((b,k)=>b.classList.toggle('sel',k===channel));
+ const ci=channelInfo(channel);
+ $('name').textContent=m.names[channel];$('english').textContent=m.english[channel];$('desc').textContent=ci[1];
+ $('inputSource').textContent=ci[0];
+ const isReal=!!(live.real&&live.real[channel]);
+ $('inputNote').textContent=isReal?'来自 RDC 单帧真实引擎资源；非实时，不随游戏画面更新。点击 0 返回总览。':((channel===4||channel===0)?'像素来自外部窗口捕获；外围通道由当前实时最终图像推导；客户端帧号来自游戏内 DXGI 代理 Present 计数提供。暂停后可切换通道对照同一帧。':'该视图由当前实时最终图像推导（非引擎 GBuffer），随游戏画面更新；暂停后可对照同一帧。');
+ $('hint').textContent=channel?(isReal?'真实捕获 · 非实时 · 按 0 返回总览':((channel!==4&&live.derived[channel]?'实时推导 · ':'')+'按 0 返回总览')):'点击外围格子查看单项';
+ $('back').disabled=!channel;ctx.clearRect(0,0,960,544);image.dataset.channel='';
+}
+function pick(){if(!pointer)return;const [x,y]=pointer;const vals=ctx.getImageData(x,y,1,1).data;
+ $('value').textContent=x+', '+y+'　RGB '+Array.from(vals.slice(0,3)).join(' / ');}
+$('search').oninput=e=>buttons.forEach((b,i)=>b.style.display=(m.names[i]+m.english[i]).toLowerCase().includes(e.target.value.toLowerCase())?'':'none');
+function pos(e){let r=image.getBoundingClientRect();return [Math.floor((e.clientX-r.left)*960/r.width),Math.floor((e.clientY-r.top)*544/r.height)]}
+image.onmousemove=e=>{pointer=pos(e);pick()};image.onclick=e=>{const [x,y]=pos(e);if(!channel)select(m.grid[Math.floor(y/136)*4+Math.floor(x/240)])};
+$('back').onclick=()=>select(0);$('prev').onclick=()=>select(channel-1);$('next').onclick=()=>select(channel+1);
+$('pause').onclick=()=>{if(!serial)return;paused=!paused;generation++;$('pause').textContent=paused?'继续':'暂停';$('pause').setAttribute('aria-pressed',paused);updateState();};
+onkeydown=e=>{if(e.target.tagName==='INPUT')return;if(['0','Escape'].includes(e.key))select(0);if(e.key==='ArrowRight')select(channel+1);if(e.key==='ArrowLeft')select(channel-1)};
+function updateState(){
+ let txt,col='';
+ if(paused&&serial){txt='暂停　#'+serial;col='#ffdf86';}
+ else if(status.frozen){txt='画面冻结　#'+(status.client_frame||serial);col='#ff9696';}
+ else if(status.live){txt='实时　#'+(status.client_frame||serial);col='#9fe0a8';}
+ else if(serial||status.last_frame){txt='数据源已断开　#'+(serial||status.last_frame);col='#ff9b6a';}
+ else if(status.client_fresh){txt='已连接 · 等待画面';col='#ffdd82';}
+ else{txt='等待 COD HQ 数据源';col='#9aa8b0';}
+ $('state').textContent=txt;$('state').style.color=col;
+ const b=$('banner');
+ if(status.frozen){b.className='on';b.textContent='COD HQ 画面冻结 · 连续两帧像素相同 · 最后帧 #'+(status.client_frame||serial||status.last_frame||0);}
+ else if(status.live||paused&&serial){b.className='';b.textContent='';}
+ else if(serial||status.last_frame){b.className='on';b.textContent='COD HQ 数据源已断开 · 最后帧 #'+(serial||status.last_frame);}
+ else if(status.client_fresh){b.className='on';b.textContent='COD HQ 已连接 · 等待外部捕获画面帧';}
+ else{b.className='on';b.textContent='等待 COD HQ 数据源（先运行游戏，再启动 Open_COD_Live.cmd）';}
+}
+async function pollStatus(){
+ try{const r=await fetch('/status',{cache:'no-store'});if(r.ok){status=await r.json();updateState();}}catch(e){}
+ setTimeout(pollStatus,400);
+}
+async function tick(){
+ let g=generation;
+ try{
+  if(!paused||image.dataset.channel===''){
+    const res=await fetch('/frame/'+channel+(paused?'?hold='+serial:''),{cache:'no-store'});
+    if(!res.ok)throw Error('no source');
+    const frame=+res.headers.get('X-Frame');
+    const raw=new Uint8ClampedArray(await res.arrayBuffer());
+    if(g===generation){ctx.putImageData(new ImageData(raw,960,544),0,0);serial=frame;image.dataset.channel=channel;image.dataset.frame=frame;pick();}
+  }
+  updateState();
+ }catch(e){
+  if(!paused)updateState();else $('state').textContent='暂停　#'+serial;
+ }
+ setTimeout(tick,65);
+}
+select(0);updateState();pollStatus();tick();
+</script></html>

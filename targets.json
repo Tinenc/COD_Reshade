@@ -1,0 +1,30 @@
+{
+  "replay": {
+    "exe": "build/ReplayLocal.exe",
+    "class": "ReplayLocal",
+    "title": "",
+    "reporters": [],
+    "errors": []
+  },
+  "lab": {
+    "exe": "lab/MeshLabLocal.exe",
+    "class": "LocalMeshWindow",
+    "title": "Mesh Lab",
+    "reporters": [],
+    "errors": ["mesh lab failure"]
+  },
+  "hq": {
+    "exe": "C:/Program Files (x86)/Steam/steamapps/common/Call of Duty HQ/cod.exe",
+    "class": "",
+    "title": "",
+    "reporters": ["codCrashHandler.exe", "bootstrapperCrashHandler.exe"],
+    "errors": ["call of duty crash", "使命召唤错误"]
+  },
+  "sp26": {
+    "exe": "C:/Program Files (x86)/Steam/steamapps/common/Call of Duty HQ/sp26/sp26-cod.exe",
+    "class": "",
+    "title": "",
+    "reporters": ["codCrashHandler.exe"],
+    "errors": ["call of duty crash", "使命召唤错误"]
+  }
+}

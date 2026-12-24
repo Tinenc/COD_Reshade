@@ -1,0 +1,127 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>COD 2094 · 缓冲显示</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101419;color:#e4e8ec;font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif}
+:root{--rule:#2f353c;--dim:#97a4b3;--accent:#9ce0cf;--mono:Consolas,"Courier New",monospace}
+button,input{font:inherit;color:inherit}button{border:0;cursor:pointer;background:none}button:hover{background:#282f38}button:focus-visible,input:focus{outline:1px solid var(--accent)}
+header,nav,.bar,.actions,.row,.head,.tabs{display:flex;align-items:center}.bar,.row,header,.head{justify-content:space-between}
+header{height:63px;padding:0 2.2vw;background:#181d23;border-bottom:1px solid var(--rule)}h1,h2,p{margin:0}
+h1{font-size:18px;font-weight:600;display:flex;gap:13px;align-items:center}h1:before{content:'';display:block;background:repeating-linear-gradient(90deg,transparent 0 6px,#181d23 6px 9px),repeating-linear-gradient(0deg,#97e6cc 0 6px,#181d23 6px 9px);width:24px;height:24px}
+code,.stat,small,kbd{font:13px var(--mono);color:var(--dim)}code.key{border-left:1px solid #46505a;padding-left:15px;letter-spacing:.6px}.actions{gap:12px}
+main{max-width:1740px;margin:auto;display:grid;grid-template-columns:258px minmax(0,1fr);height:calc(100vh - 63px)}
+aside{background:#151a20;display:flex;flex-direction:column;border-right:1px solid var(--rule);min-height:0}
+input{background:#0d1116;border:1px solid var(--rule);padding:8px 11px;border-radius:5px;width:100%}.search{padding:16px 13px 10px}
+#list{overflow-y:auto;flex:1;scrollbar-color:#48535e #171b21;scrollbar-width:thin;padding:0 7px 10px}
+.choice{width:100%;display:grid;grid-template-columns:28px 1fr max-content;align-items:center;text-align:left;gap:6px;padding:8px 9px;border-radius:4px;font-size:13px;min-height:37px}
+.choice.sel{background:#29453f;box-shadow:inset 3px 0 0 #91ead1;color:#e6fff6}.choice:first-child{margin-bottom:6px}
+.choice span:last-child{font-size:11px}.muted,small{color:var(--dim)}.tag{color:#adc7e9}.tag[data-kind=待定位]{color:#8492a1}.tag[data-kind=近似]{color:#ecc18c}.tag[data-kind=原始读回],.tag[data-kind=总览]{color:var(--accent)}
+.foot{padding:12px 16px;border-top:1px solid var(--rule);font-size:12px;color:var(--dim)}
+article{padding:18px 2vw 32px;overflow-y:auto;min-width:0}.head{gap:10px;margin-bottom:14px;flex-wrap:wrap}
+h2{font-size:20px;font-weight:600}#english{font-size:13px;margin-left:10px}nav{gap:9px}
+nav button,.tabs button,.actions button{border-radius:4px;padding:7px 12px;border:1px solid var(--rule);font-size:13px}.tabs{gap:3px;border:1px solid var(--rule);border-radius:6px;padding:3px}.tabs button{border:0;color:var(--dim);padding:5px 12px}.tabs button.active{background:#324039;color:#b8f7e5}
+.stage{position:relative;margin:auto;width:min(100%,max(720px,108vh));box-shadow:0 0 0 1px #373f49;background:#070a0d;line-height:0}
+canvas{width:100%;aspect-ratio:960/544;cursor:crosshair;display:block}#outline{position:absolute;display:none;pointer-events:none;box-shadow:inset 0 0 0 2px #fff04a;width:25%;height:25%}
+#cross{position:absolute;pointer-events:none;display:none;width:15px;height:15px;transform:translate(-50%,-50%);border-radius:50%;border:1px solid white;box-shadow:0 0 0 1px #111,inset 0 0 0 1px #111}
+.bar{margin:12px 0;font-size:12px;gap:8px;color:var(--dim);flex-wrap:wrap}#coords{font:13px var(--mono);color:#d4dce5}
+.panel{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);border:1px solid var(--rule);background:#171c22;border-radius:6px;overflow:hidden}
+section{padding:16px 18px;min-width:0}section+section{border-left:1px solid var(--rule)}section p{font-size:13px;color:#acb7c4;line-height:1.8;margin-top:7px}
+.label{font-size:11px;color:var(--dim);letter-spacing:.5px;margin-bottom:8px}
+#source{color:#e8edf1;font-weight:600}#value{font:15px var(--mono);color:var(--accent);overflow-wrap:anywhere}
+#evidence{overflow-wrap:anywhere}#source,#value{min-height:24px}
+details{margin-top:15px;color:#b9c3cd;font-size:13px;padding:0 3px;line-height:1.85}summary{cursor:pointer;color:#a3baca}
+strong{color:var(--accent)}#back:disabled{opacity:.42;cursor:default}.sep{color:#53616e}kbd{padding:1px 5px;border-radius:3px;border:1px solid #42505d}
+@media(max-width:920px){main{grid-template-columns:213px minmax(0,1fr)}.choice{grid-template-columns:20px 1fr max-content;padding:7px 4px;font-size:12px}.panel{grid-template-columns:1fr}section+section{border:0;border-top:1px solid var(--rule)}header code.key{display:none}}
+@media(max-width:680px){header{height:54px}.actions code{display:none}main{display:flex;flex-direction:column;height:auto}.search{padding:8px}aside{height:206px;flex-shrink:0}.foot{display:none}article{padding:12px;overflow:visible}.actions button{padding:4px 8px}nav{gap:5px}h1{font-size:16px}#english{display:none}.tabs button{padding:6px 8px}}
+</style></head><body>
+<header><h1>缓冲显示 <code class="key">COD HQ &nbsp;/&nbsp; FRAME 2094</code></h1><div class="actions"><code>D3D12　·　UE 5.9 对照</code><button id="back">返回总览　0</button></div></header>
+<main><aside><div class="search"><input type="search" id="search" autocomplete="off" aria-label="搜索通道" placeholder="搜索通道或英文名"></div><div id="list"></div><div class="foot">24 个通道　·　16 项有数据或辅助图<br>8 项待定位　·　单帧离线分析</div></aside>
+<article><div class="head"><h2><span id="name">总览</span><code id="english"></code></h2>
+<nav><div class="tabs"><button id="ref" class="active">离线参考</button><button id="fx">ReShade 读回</button></div><button id="prev" aria-label="上一项">←</button><button id="next" aria-label="下一项">→</button></nav></div>
+<div class="stage"><canvas id="image" width="960" height="544"></canvas><div id="outline"></div><div id="cross"></div></div>
+<div class="bar"><span id="hint"></span><span id="coords"></span></div>
+<div class="panel"><section><div class="label" id="type">总览布局</div><div id="source"></div><p id="note"></p></section><section><div class="label" id="what"></div><div id="value"></div><p id="evidence"></p></section></div>
+<details><summary>查看来源、采样与验证依据</summary><div id="meta"></div>
+<p>本机 UE 5.9 默认配置有 21 个位置。渲染器按 4×4 视口排布，中心四格保留底图。这里用场景颜色候选作为底图。曝光、取样时机、材质属性和世界单位仍需单独确认。</p>
+<p>4K 资源按固定 960×544 预览的像素中心点采样，显示原资源坐标。局部掩码仅适用于对应诊断。两端结果相同只证明显示一致。独立通道测试不比较底部 46 行的 ReShade 状态栏。</p>
+<p>原始文件　COD_RDC_cod_frame2094.rdc<br>SHA-256　<code id="hash" style="overflow-wrap:anywhere"></code></p></details>
+</article></main>
+<script>
+const m=/*MANIFEST*/,pics=/*IMAGES*/,fields=/*VALUES*/,verify=/*VERIFY*/;
+const $=k=>document.getElementById(k),ctx=$('image').getContext('2d',{willReadFrequently:true});
+const entries=[{num:0,name:'总览',id:'Overview',en:'Overview',status:'总览'},...m.entries],buttons=[];
+let selected=0,fx=0,epoch=0,values=null,pinned=false,last=[480,136],view=null;
+$('hash').textContent=m.capture;
+function init(){
+ for(const e of entries){
+ let el=document.createElement('button');el.className='choice';el.dataset.id=e.id;el.title=e.en;
+ el.innerHTML='<code>'+String(e.num).padStart(2,'0')+'</code><span>'+e.name+'</span><span data-kind="'+e.status+'" class="tag">'+(e.num?e.status:'4 × 4')+'</span>';
+ el.onclick=()=>choose(e.num);buttons.push(el);$('list').append(el);
+ }
+ $('search').oninput=()=>{const q=$('search').value.trim().toLowerCase();entries.forEach((e,i)=>buttons[i].style.display=[e.name,e.en,e.id].join(' ').toLowerCase().includes(q)?'grid':'none')};
+ $('back').onclick=()=>choose(0);$('next').onclick=()=>step(1);$('prev').onclick=()=>step(-1);
+ $('ref').onclick=()=>{fx=0;choose(selected,true)};$('fx').onclick=()=>{fx=1;choose(selected,true)};
+ document.onkeydown=e=>{
+ if(e.target===$('search')){if(e.key==='Escape'){e.target.value='';e.target.oninput();e.target.blur()}return}
+ if(e.key==='ArrowRight')step(1);else if(e.key==='ArrowLeft')step(-1);
+ else if(['0','Escape','Backspace'].includes(e.key)){e.preventDefault();choose(0)}
+ };
+ choose(0);
+}
+function step(n){choose((selected+n+25)%25);buttons[selected].scrollIntoView({block:'nearest'})}
+async function choose(i,keep=false){
+ const token=++epoch,e=entries[i];
+ selected=i;values=null;view=null;
+ if(!keep){pinned=false;last=[480,136]}
+ $('cross').style.display=$('outline').style.display='none';
+ buttons.forEach((b,j)=>b.classList.toggle('sel',j===i));$('name').textContent=e.name;
+ $('english').textContent=e.id;$('back').disabled=!i;
+ $('ref').classList.toggle('active',!fx);$('fx').classList.toggle('active',!!fx);
+ $('coords').textContent='';ctx.clearRect(0,0,960,544);
+ $('hint').textContent=i?'移动查看像素，点击锁定，再次点击解锁。':'点击周围的格子查看单通道。中间区域保留场景底图。';
+ $('type').textContent=i?e.status+'　/　'+(e.source?'EID '+e.source.split('-')[0]+'　·　资源 '+e.source.split('-')[1]:'原始数据未确认'):'总览布局';
+ $('source').textContent=i?e.title:'4 × 4　·　12 个通道与中央场景';
+ $('note').textContent=i?e.note:'左侧提供全部 24 个独立视图。带“近似”标记的颜色仅用于诊断，不能作为原始材质参数。';
+ $('what').textContent=i?e.values||'通道状态':'D3D12 WARP　/　显示核对';
+ $('value').textContent=i?(e.sample?'正在读取…':'无可用数值'):'25 / 25　·　总览恢复一致';
+ $('evidence').textContent=i?(e.source?e.format+'　'+e.size.join(' × '):'保留入口，未填入虚构数据。'):'总览最大误差 '+verify.overview.maxError+' / 255。单帧显示通过不代表 UE 通道语义全部通过。';
+ $('meta').textContent=i?'BaseEngine.ini 第 '+e.line+' 行 · '+e.material+' · '+e.inputs.join(' / ')+' · 自动曝光标记 '+(e.auto?'开':'关')+'。'+(e.source?' 源格式 '+e.format+'，切片 '+e.slice+'。事件摘录 '+e.events.map(t=>t.join(' ')).join('，')+'。':'')+' 内容等价性仍待验证。':'独立宿主回放，测试窗口没有附加游戏。纵横坐标均按有效视口映射。';
+ const img=new Image();img.src='data:image/png;base64,'+pics[fx][i];await img.decode();if(token!==epoch)return;
+ ctx.drawImage(img,0,0);view=ctx.getImageData(0,0,960,544).data;
+ if(e.sample){
+   try{
+    const bytes=Uint8Array.from(atob(fields[e.sample]),c=>c.charCodeAt(0));
+    const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+    const a=await new Response(stream).arrayBuffer();if(token!==epoch)return;
+    values=new Float32Array(a);
+   }catch(err){$('value').textContent='需要支持 DecompressionStream 的浏览器';return}
+ }
+ if(i)inspect(...last);
+ $('image').dataset.shown=fx+'-'+i;
+}
+function point(ev){
+ const r=$('image').getBoundingClientRect();
+ return [Math.min(959,Math.max(0,Math.floor((ev.clientX-r.left)*960/r.width))),Math.min(543,Math.max(0,Math.floor((ev.clientY-r.top)*544/r.height)))];
+}
+function inspect(x,y){
+ if(!view)return;
+ const t=(y>>0)*960+x,d=entries[selected],cell=Math.floor(y/136)*4+Math.floor(x/240);
+ if(!selected){
+   const j=m.grid[cell],box=$('outline');
+   box.style.display=j?'block':'none';box.style.left=(cell%4)*25+'%';box.style.top=Math.floor(cell/4)*25+'%';
+   $('coords').textContent=j?entries[j].name+'　·　'+entries[j].status:'中央场景';return;
+ }
+ last=[x,y];const cross=$('cross');
+ cross.style.display=pinned?'block':'none';cross.style.left=(x+.5)*100/960+'%';cross.style.top=(y+.5)*100/544+'%';
+ $('coords').textContent=(pinned?'锁定　':'')+x+', '+y+'　'+(fx&&y>=498?'状态栏':'RGB  '+view.slice(t*4,t*4+3).join('  '));
+ if(values){
+ const v=values.subarray(t*d.dims,(t+1)*d.dims);
+ $('value').textContent=Array.from(v,n=>Number.isInteger(n)?String(n):Number(n.toPrecision(7)).toString()).join('   /   ');
+ const [w,h]=d.size;
+ $('evidence').textContent=d.format+'　·　'+w+' × '+h+'　·　源坐标 ('+Math.floor((x+.5)*w/960)+', '+Math.floor((y+.5)*h/544)+')'+(fx&&y>=498?'。数值取自状态栏下方的原图。':'');
+ }
+}
+$('image').onmousemove=e=>{if(!pinned)inspect(...point(e))};
+$('image').onmouseleave=()=>{$('outline').style.display='none'};
+$('image').onclick=e=>{const [x,y]=point(e);if(!selected){const n=m.grid[Math.floor(y/136)*4+Math.floor(x/240)];if(n)choose(n);return}pinned=!pinned;inspect(x,y)};
+init();
+</script></body></html>

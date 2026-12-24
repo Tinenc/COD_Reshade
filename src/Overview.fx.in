@@ -1,0 +1,76 @@
+// Screen-space viewer. All three textures belong to this independent effect.
+uniform int Channel < ui_type = "combo"; ui_label = "Buffer visualization";
+ ui_items = "@ITEMS@"; > = 0;
+uniform bool Labels < ui_label = "Labels and source state"; > = true;
+texture2D Planes < source="planes.png"; > { Width=5760; Height=2176; Format=RGBA8; };
+texture2D Legend < source="legend.png"; > { Width=960; Height=1150; Format=RGBA8; };
+texture2D GridInk < source="grid.png"; > { Width=960; Height=544; Format=RGBA8; };
+sampler2D S { Texture=Planes; MinFilter=POINT; MagFilter=POINT; MipFilter=POINT; };
+sampler2D L { Texture=Legend; MinFilter=POINT; MagFilter=POINT; MipFilter=POINT; };
+sampler2D G { Texture=GridInk; MinFilter=POINT; MagFilter=POINT; MipFilter=POINT; };
+static const int Grid[16]={@GRID@};
+static const int Decode[24]={@MODE@};
+void Fullscreen(uint id:SV_VertexID,out float4 position:SV_Position,out float2 uv:TEXCOORD0)
+{
+    uv=float2(id==2?2.0:0.0,id==1?2.0:0.0);
+    position=float4(uv*float2(2,-2)+float2(-1,1),0,1);
+}
+float unsignedFloat(float code,float scale)
+{
+    float e=floor(code/scale);
+    return exp2(max(1.0,e)-15.0)*(step(1.0,e)+frac(code/scale));
+}
+float3 displayAt(int id,float2 pos)
+{
+    int k=clamp(id-1,0,23);
+    int row=int(floor(float(k)*0.16666667+0.001));
+    float2 cell=float2(k-row*6,row);
+    float4 raw=tex2Dlod(S,float4((cell+pos)/float2(6,4),0,0));
+    float3 a=raw.rgb;
+    float3 value=a;
+    int op=Decode[k];
+    if(op==1){
+        float4 b=floor(raw*255.0+0.5);
+        float3 t=float3(unsignedFloat(b.x+2048.0*frac(b.y/8.0),64.0),
+                        unsignedFloat(floor(b.y/8.0)+2048.0*frac(b.z/64.0),64.0),
+                        unsignedFloat(floor(b.z/64.0)+b.w*4.0,32.0));
+        if(id==13)t*=4.0;
+        if(id==15)t=dot(t,float3(.2126,.7152,.0722)).xxx;
+        value=pow(saturate(t/(1+t)),1.0/2.2);
+    }else if(op==2){
+        float2 f=a.xy*2-1;
+        float3 n=float3(f,1-abs(f.x)-abs(f.y));
+        n.xy-=sign(f)*max(0.0,-n.z);
+        value=(normalize(n)*0.5+0.5)*a.z;
+    }else if(op==3)value=pow(abs(a),1.0/2.2);
+    return value;
+}
+float4 BufferPS(float4 position:SV_Position,float2 uv:TEXCOORD0):SV_Target
+{
+    float2 size=float2(960,544);
+    float2 p=floor(position.xy);
+    float3 c;
+    float4 ink=0;
+    if(Channel==0){
+        int2 cell=int2(p/float2(240,136));
+        int id=Grid[cell.y*4+cell.x];
+        if(id==0)c=displayAt(11,uv);
+        else {
+            float2 origin=(p-float2(cell)*float2(240,136))*4;
+            c=0;
+            [unroll] for(int j=0;j<4;j++)
+            [unroll] for(int i=0;i<4;i++)
+                c+=displayAt(id,(origin+float2(i+.5,j+.5))/size)/16.0;
+        }
+        if(Labels)ink=tex2Dlod(G,float4(uv,0,0));
+    }else{
+        c=displayAt(Channel,uv);
+        if(Labels && p.y>=498)
+            ink=tex2Dlod(L,float4(uv.x,(p.y-498+46*Channel+.5)/1150.0,0,0));
+    }
+    return float4(lerp(c,ink.rgb,ink.a),1);
+}
+technique BufferOverview < ui_label="COD 2094 | Buffer Visualization"; >
+{
+    pass { VertexShader=Fullscreen; PixelShader=BufferPS; }
+}

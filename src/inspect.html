@@ -1,0 +1,58 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>COD · 2094 帧分析</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#0c1016;color:#e7ecf2;font:14px "Segoe UI","Microsoft YaHei",sans-serif}main{max-width:1560px;padding:26px 3%;margin:auto}header,.toolbar,.line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between;border-bottom:1px solid #2a3139;padding-bottom:20px}h1{font-size:22px;margin:0;letter-spacing:.02em} small,code,.sub{color:#99aab8}code,b,.mono{font-family:Consolas,monospace}em{font:700 13px Consolas;color:#76e3bf;letter-spacing:2px;font-style:normal}button{font:inherit;background:#1d252e;color:#c4cfd8;cursor:pointer;padding:9px 14px;border:1px solid #303c49;border-radius:5px}button:hover{background:#2c3743}button.active{color:#081412;background:#7deac3;border-color:#7deac3}.toolbar{margin:20px 0;gap:7px}.grid{display:grid;grid-template-columns:minmax(0,1fr) 294px;gap:20px}section,aside{min-width:0}canvas{display:block;width:100%;aspect-ratio:960/544;cursor:crosshair;background:#070b12;object-fit:contain}.line{justify-content:space-between;margin:12px 0}.sub{line-height:1.85}aside{background:#141a22;border:1px solid #293541;border-radius:7px;overflow:hidden}.title{padding:14px 16px;border-bottom:1px solid #303c49;font-weight:600}#rows{max-height:430px;overflow:auto}.event{display:grid;width:100%;grid-template-columns:16px 1fr 1fr;align-items:center;gap:10px;border:0;border-radius:0;border-bottom:1px solid #26313c;text-align:left;font:14px Consolas;line-height:1.45;background:transparent}.event:hover,.event.sel{background:#2d3a48}.event span:last-child{text-align:right}i{width:13px;height:13px;border-radius:3px}#detail{padding:15px;line-height:1.95;border-top:1px solid #344353;min-height:135px}#detail b{color:#85e5c9}#reset{margin-left:auto}footer{border-top:1px solid #2c3540;margin-top:24px;padding:14px 0;font-size:13px}strong{color:#b5f3df} @media(max-width:920px){.grid{grid-template-columns:1fr}#rows{max-height:230px}main{padding:16px}}
+</style>
+<main><header><h1><em>COD &nbsp;/&nbsp; 2094</em>　绘制区间检查器</h1><code>D3D12　·　RDC 1.46　·　960 × 544</code></header>
+<div class="toolbar" id="toolbar"><button id="reset">清除选择　Esc</button></div>
+<div class="grid"><section><canvas id="screen" width="960" height="544"></canvas>
+<div class="line"><span id="help" class="sub"></span><code id="point"></code></div>
+<div id="stats" class="line"></div>
+<div class="sub" id="desc"></div>
+</section><aside><div class="title">候选 Draw <span style="float:right" class="sub">归属像素</span></div><div id="rows"></div><div id="detail"></div></aside></div>
+<footer class="sub">COD_RDC_cod_frame2094.rdc　 /　单帧离线诊断。使用 RT 57293 的颜色变化和 RT 57115 的非零区域，按间接绘制区间估计像素归属。颜色取自 VB、IB 与索引范围的哈希。不同区间可能撞色，点击可区分。灰色表示未归属。<br>参考图来自 RDC 内嵌预览，包含 UI，分辨率和处理阶段均不同。切到参考图时暂停拾取。</footer></main>
+<script>
+const data=/*DATA*/,sources=/*IMAGES*/, $=id=>document.getElementById(id);
+const canvas=$('screen'),ctx=canvas.getContext('2d',{willReadFrequently:true}),imgs={},rows={},buttons={};
+const labels={interval:'分区',edges:'分区与边界',color:'中间色',reference:'抓帧预览',A:'ReShade A',B:'ReShade B',A2:'恢复 A′'};
+const notes={interval:'按绑定和索引范围分色。',edges:'深线表示相邻整数值发生变化，未验证为三角形边线。',color:'将 RT 57293 在 EID 8143 的 HDR 颜色映射到可显示范围，仅保留已归属区域。',reference:'原始 RDC 内嵌预览。',A:'WARP 重绘，替身关闭。',B:'WARP 重绘，替身开启。',A2:'WARP 重绘，关闭替身后的读回。'};
+let pixels,mode=sources.B?'B':'edges',selected=0;
+const idAt=i=>pixels[i*4]+256*pixels[i*4+1];
+function draw(){
+ for(let k in buttons) buttons[k].classList.toggle('active',k===mode);
+ $('help').textContent=notes[mode];
+ let im=imgs[mode];canvas.height=mode==='reference'?540:544;ctx.drawImage(im,0,0,960,canvas.height);
+ if(selected&&mode!=='reference'){
+  const buf=ctx.getImageData(0,0,960,544);
+  for(let i=0;i<960*544;i++) if(idAt(i)!==selected) for(let c=0;c<3;c++)buf.data[i*4+c]*=.19;
+  ctx.putImageData(buf,0,0)
+ }
+}
+function choose(id,scroll=false){
+ selected=id;for(let k in rows)rows[k].classList.toggle('sel',Number(k)===id);
+ let d=data.events.find(v=>v.eid===id);
+ $('detail').innerHTML=d?'<b>EID '+id+'</b>　'+d.pixels.toLocaleString()+' px<br>采样　'+d.start+' → '+d.end+'<br>PSO　'+d.pso.split('::')[1]+'　 PS　'+d.ps.split('::')[1]+'<br>首索引　'+d.first+'　 数量　'+d.count+'<br><code>'+d.key+'</code>':'点击画面或右侧事件以单独查看一个区间。再点一次可恢复全图。';
+ if(scroll&&id) rows[id].scrollIntoView({block:'nearest'});
+ draw();
+}
+function hit(ev){
+ if(mode==='reference')return 0;
+ let r=canvas.getBoundingClientRect(),x=Math.floor((ev.clientX-r.left)*960/r.width),y=Math.floor((ev.clientY-r.top)*544/r.height);
+ let i=x+960*y,id=idAt(i);
+ $('point').textContent=x+', '+y+'　'+(id?'EID '+id:pixels[i*4+2]?'未归属':'背景');return id;
+}
+Promise.all(Object.entries(sources).map(async([key,url])=>{let im=imgs[key]=new Image;im.src=url;await im.decode()})).then(()=>{
+ ctx.drawImage(imgs.ids,0,0);pixels=ctx.getImageData(0,0,960,544).data;
+ for(let k in labels)if(imgs[k]){
+  let b=buttons[k]=document.createElement('button');b.textContent=labels[k];b.onclick=()=>{mode=k;$('point').textContent='';draw()};$('toolbar').insertBefore(b,$('reset'))
+ }
+ for(let d of data.events.sort((a,b)=>b.pixels-a.pixels)){
+  let b=rows[d.eid]=document.createElement('button');b.className='event';b.innerHTML='<i style="background:hsl('+d.palette*360/1536+' 93% 54%)"></i><span>EID '+d.eid+'</span><span>'+d.pixels.toLocaleString()+'</span>';
+  b.onclick=()=>{if(mode==='reference')mode='edges';choose(selected===d.eid?0:d.eid)};$('rows').append(b)
+ }
+ $('stats').innerHTML='<strong>'+data.groups+' 个可见区间</strong><span>'+data.assigned.toLocaleString()+' / '+data.nonzero.toLocaleString()+' 非零像素</span><span>'+(data.nonzero-data.assigned)+' 未归属</span>';
+ $('desc').textContent='全帧 '+data.draws+' 个 Draw。对 EID 7883–8143 中的 '+data.events.length+' 次非空间接绘制采样。当前 '+data.colors+' 种颜色。'+(imgs.B?' 本地 ReShade 读回已通过 A/B/A 对比。':'');
+ canvas.onmousemove=hit;canvas.onclick=e=>{if(mode!=='reference'){let id=hit(e);choose(id===selected?0:id,true)}};
+ $('reset').onclick=()=>choose(0);document.onkeydown=e=>{if(e.key==='Escape')choose(0)};choose(0)
+});
+</script></html>
