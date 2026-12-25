@@ -234,7 +234,8 @@ def _draw_tile(canvas, draw, rect, item_id, image, status, note, s, *, split=Fal
         _rect(draw, (bx, by, bx + bw, by + bh), fill=BAR, outline=None)
         _text(draw, bx + bw // 2, by + bh // 2, status, chip_font,
               (120, 255, 170, 255) if status == '真实捕获' else (
-                  SIGNAL if status == '实时推导' else (GOLD if status == '未输出' else DIM)), 'mm')
+                  (255, 210, 110, 255) if status.startswith('真实捕获') else (
+                      SIGNAL if status == '实时推导' else (GOLD if status == '未输出' else DIM))), 'mm')
     # bottom label strip
     _rect(draw, (x0, y1 - label_h, x1, y1), fill=BAR)
     lf = _font(max(9, (13 if not split else 11) * s), bold=True)

@@ -85,35 +85,57 @@ def _decode_r11g11b10(rows, w, h):
 
 
 def _decode_floatz_linear(rows, w, h):
-    """Decode IW9 1920x1088 R16_FLOAT FloatZ (near bright, far dark, sky black)."""
-    z = np.frombuffer(rows.tobytes(), dtype='<f2').reshape(h, w).astype('f')
-    # Downsample 2x2 immediately for 4x speed when 1920x1088 -> 960x544
+    """Decode IW9 1920x1088 R16_FLOAT FloatZ into exact metric linear Z (meters).
+
+    Verified by Bread AI (frame1759 EID 6422 cs_resolve_floatz_full_velocity + CBuffer 871,
+    112,125-pixel check against D32S8 yields std=0.00024 in):
+      - d <= 0.984375 (F >= -1.0): z_in = (F + 1.0) / 0.0138
+      - d >  0.984375 (F <  -1.0): z_in = 66193.5 / max(681.333 - F, 1e-3)
+      - z_m = z_in * 0.0254  (1 inch = 0.0254 m; near plane ~0.100 m)
+    Note: objects closer than 1.84m (72.46 in, e.g. FPS viewmodel weapons/walls) have
+    F in [-1.0, 0.0], which MUST be treated as valid near depth, NOT discarded!
+    """
+    f = np.frombuffer(rows.tobytes(), dtype='<f2').reshape(h, w).astype('f')
     if w == 1920 and h == 1088:
-        z = z[0::2, 0::2]
+        f = f[0::2, 0::2]
         w, h = 960, 544
-    z = np.nan_to_num(z, nan=65504.0, posinf=65504.0, neginf=65504.0)
-    # Piecewise IW9 far encoding (verified in 6422/8946 DXIL)
-    neg_far = z < -1.0
-    z_lin = np.where(neg_far, 1.0 / np.maximum(z * (-1.51072e-5) + 0.0102931, 1e-6), z)
-    valid = (z_lin > 1e-4) & (z_lin < 60000.0)
+    finite = np.isfinite(f)
+    valid = finite & (f < 60000.0) & (f > -65000.0)
     valid_pct = float(valid.mean() * 100.0)
     if valid_pct < 0.05:
         return None, {'valid_pct': valid_pct}
-    zv = z_lin[valid]
+
+    f_safe = np.where(valid, f, 0.0)
+    near_branch = f_safe < -1.0
+    z_in = np.where(near_branch,
+                    66193.5 / np.maximum(681.333 - f_safe, 1e-3),
+                    np.maximum((f_safe + 1.0) / 0.0138, 1e-3))
+    z_m = z_in * 0.0254  # meters
+
+    zv = z_m[valid]
     p1, p50, p99 = [float(x) for x in np.percentile(zv, [1, 50, 99])]
-    # Balanced log compression preserving near character detail AND mid/far scene separation
-    if p99 <= 1.5:
-        lo, hi = max(0.005, p1 * 0.85), max(p99 * 1.15, p1 + 0.05)
-        disp = np.where(valid, 1.0 - np.clip((z_lin - lo) / max(hi - lo, 1e-5), 0.0, 1.0) * 0.90, 0.0)
+
+    # Physically grounded log-distance display (near bright, far dark, sky black):
+    # preserves close viewmodel/character detail AND mid/far building silhouettes.
+    z_near = max(0.05, p1 * 0.85)
+    z_far = max(p99 * 1.15, z_near + 0.5)
+    if z_far - z_near <= 2.5:
+        disp = np.where(valid, 1.0 - np.clip((z_m - z_near) / max(z_far - z_near, 1e-4), 0.0, 1.0) * 0.90, 0.0)
     else:
-        z_shift = np.maximum(z_lin - p1 * 0.8, 0.0)
-        scale = 3.5 / max(p50, 0.3)
-        denom = math.log1p(max(p99 - p1 * 0.8, 1.0) * scale)
-        norm = np.log1p(z_shift * scale) / max(denom, 1e-5)
+        scale = 2.0 / max(p50 - z_near, 0.35)
+        denom = math.log1p(max(z_far - z_near, 1.0) * scale)
+        norm = np.log1p(np.maximum(z_m - z_near, 0.0) * scale) / max(denom, 1e-5)
         disp = np.where(valid, 1.0 - np.clip(norm, 0.0, 1.0) * 0.92, 0.0)
     rgb = np.dstack([disp, disp, disp])
     im = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
-    stats = {'valid_pct': round(valid_pct, 2), 'z_p1': round(p1, 5), 'z_p50': round(p50, 5), 'z_p99': round(p99, 5)}
+    stats = {
+        'valid_pct': round(valid_pct, 2),
+        'z_min_m': round(float(zv.min()), 3),
+        'z_p1_m': round(p1, 3),
+        'z_p50_m': round(p50, 3),
+        'z_p99_m': round(p99, 3),
+        'unit': 'm',
+    }
     return im, stats
 
 
@@ -324,7 +346,7 @@ def update_once(max_age=6.0, include_all=False):
     # Build verified semantic F8 item mapping strictly by hardware role signature (NO index guessing!)
     items = {}
 
-    # 04 Linear Depth <- FLOATZ_1920
+    # 04 Linear Depth <- FLOATZ_1920 (exact metric Z verified by Bread AI)
     fz = _pick_best(decoded_list, 'FLOATZ_1920',
                     key_fn=lambda c: (c.get('stats', {}).get('valid_pct', 0) > 1.0,
                                       c.get('present', 0),
@@ -333,19 +355,19 @@ def update_once(max_age=6.0, include_all=False):
         st = fz.get('stats', {})
         items['4'] = {
             **fz,
-            'title': '线性深度 · 真实捕获（FloatZ 1080p）',
-            'note': f"原生 R16F FloatZ · valid={st.get('valid_pct',0)}% · z={st.get('z_p1',0)}~{st.get('z_p99',0)}",
+            'title': '线性深度 · 真实捕获（FloatZ 米制）',
+            'note': f"原生 R16F FloatZ · valid={st.get('valid_pct',0)}% · {st.get('z_p1_m',0)}m~{st.get('z_p99_m',0)}m",
             'status': '真实捕获',
         }
 
-    # 05 Base Color / Diffuse Irradiance <- full-scene opaque MAT_RT1 (excludes sparse translucent RT1)
+    # 05 Base Color / Diffuse SSS Input <- full-scene opaque MAT_RT1 (D = L_d * sqrt(A); not pure unlit albedo)
     rt1 = _pick_best(decoded_list, 'MAT_RT1')
     if rt1:
         items['5'] = {
             **rt1,
-            'title': '基础色/漫射基底 · 真实捕获（RT1）',
-            'note': 'IW9 Forward+ 双MRT RT1 漫反射基底（去主高光）',
-            'status': '真实捕获',
+            'title': '漫射基底（非纯反照率） · 真实捕获（RT1）',
+            'note': 'IW9 Forward+ RT1=L_d*sqrt(A)（含漫射光照，无独立全屏Albedo）',
+            'status': '真实捕获(候选)',
         }
 
     # 06A Geometry Normal <- GEOM_NORMAL_X4 (4x MSAA R16_UINT CS-unpacked)
@@ -358,32 +380,32 @@ def update_once(max_age=6.0, include_all=False):
             'status': '真实捕获',
         }
 
-    # 06B Shading/Bent Normal <- GTAO_BENT_ARR4 hi16 (cs_gtao) + 09 GTAO (lo8)
+    # 06B Bent Normal <- GTAO_BENT_ARR4 hi16 (cs_gtao) + 09 GTAO (lo8)
     gb = _pick_best(decoded_list, 'GTAO_BENT_ARR4')
     if gb:
         items['13'] = {
             **gb,
-            'title': '弯曲/着色法线 · 真实捕获（GTAO Bent）',
-            'note': 'cs_gtao R32_UINT(arr=4) 高16位八面体法线',
-            'status': '真实捕获',
+            'title': 'GTAO 弯曲法线（非独立着色法线） · 真实捕获',
+            'note': 'cs_gtao R32_UINT(arr=4) 高16位八面体 Bent Normal',
+            'status': '真实捕获(候选)',
         }
         if gb.get('gtao_file'):
             items['9'] = {
                 **gb,
                 'file': gb['gtao_file'],
                 'title': '环境光遮蔽 · 真实捕获（GTAO）',
-                'note': 'cs_gtao R32_UINT(arr=4) 低8位真实遮蔽',
+                'note': 'cs_gtao R32_UINT(arr=4) 低8位真实可见度',
                 'status': '真实捕获',
             }
 
-    # 10 Reflection / Specular Split <- full-scene opaque MAT_RT0 (excludes sparse translucent RT0)
+    # 10 Reflection / Specular Split <- full-scene opaque MAT_RT0 (H on SSS; H+D*S on non-SSS)
     rt0 = _pick_best(decoded_list, 'MAT_RT0')
     if rt0:
         items['10'] = {
             **rt0,
-            'title': '反射/高光分离 · 真实捕获（RT0）',
-            'note': 'IW9 Forward+ 双MRT RT0 主光/镜面分离层',
-            'status': '真实捕获',
+            'title': '高光/主光分离（非纯反射） · 真实捕获（RT0）',
+            'note': 'IW9 Forward+ RT0（SSS区为纯高光H，非SSS区含H+D*S）',
+            'status': '真实捕获(候选)',
         }
 
     if include_all or (_TICK % 12 == 1):
