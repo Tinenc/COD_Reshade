@@ -236,9 +236,17 @@ def main():
     ap.add_argument('--dump', default='', help='write the last captured frame here')
     ap.add_argument('--dump-full', default='', help='write one full-resolution PrintWindow capture here')
     ap.add_argument('--no-derive', action='store_true', help='publish final image only (no live derived channels)')
+    ap.add_argument('--light', action='store_true', help='lightweight window heartbeat only (no PrintWindow DWM grab or 23-BMP derivation)')
     a = ap.parse_args()
+    if a.light:
+        a.no_derive = True
 
     guard.check_locks()
+    singleton_tok = None
+    if not a.synthetic and not a.frames and not a.duration:
+        import process_singleton
+        singleton_tok = process_singleton.claim_singleton('host', 'cod_live_host.py')
+    last_singleton_chk = 0.0
     OUT.mkdir(parents=True, exist_ok=True)
     pub = CodPublisher()
     for attempt in range(300):
@@ -271,6 +279,12 @@ def main():
         worker.start()
     while True:
         now = time.time()
+        if singleton_tok and now - last_singleton_chk >= 1.0:
+            last_singleton_chk = now
+            import process_singleton
+            if not process_singleton.still_singleton('host', singleton_tok):
+                print('host superseded by newer instance; exiting', flush=True)
+                break
         if a.duration and now - start >= a.duration:
             break
         pub.heartbeat()
@@ -290,39 +304,42 @@ def main():
             win = find_cod_window()
             if win:
                 hwnd, title, rect = win
-                frame, src, full = grab_window(hwnd, rect)
-                if frame is not None:
-                    cap_st = feed.status_only()
-                    cap_frame = cap_st['client_frame'] if cap_st.get('client_fresh') else 0
-                    data = frame.tobytes()
-                    if detector.update(data):
-                        if not frozen:
-                            frozen = True
-                            pub.set_flags(FLAG_FROZEN)
-                            print('host frozen: two consecutive identical frames at client_frame=%s' % cap_frame,
-                                  flush=True)
-                    else:
-                        if frozen:
-                            frozen = False
-                            pub.set_flags(0)
-                            print('host recovered: frame changed at client_frame=%s' % cap_frame, flush=True)
-                        publish_seq += 1
-                        fnum = cap_frame if cap_frame > last_fnum else last_fnum + 1
-                        last_fnum = fnum
-                        pub.publish(data, src[0], src[1], fmt=0,
-                                    client_frame=fnum, pixel_frame=fnum, flags=0)
-                        published += 1
-                        if worker is not None:
-                            worker.submit(data, prev_data, publish_seq, fnum, fnum)
-                            prev_data = data
-                        dump_every += 1
-                        if a.dump and dump_every >= max(1, int(a.fps)):
-                            dump_every = 0
-                            frame.save(a.dump)
-                        if a.dump_full and not full_saved and full is not None:
-                            full_saved = True
-                            full.convert('RGB').save(a.dump_full)
-                            print('host saved full capture %s %dx%d' % (a.dump_full, src[0], src[1]), flush=True)
+                if a.light:
+                    pub.set_flags(0)
+                else:
+                    frame, src, full = grab_window(hwnd, rect)
+                    if frame is not None:
+                        cap_st = feed.status_only()
+                        cap_frame = cap_st['client_frame'] if cap_st.get('client_fresh') else 0
+                        data = frame.tobytes()
+                        if detector.update(data):
+                            if not frozen:
+                                frozen = True
+                                pub.set_flags(FLAG_FROZEN)
+                                print('host frozen: two consecutive identical frames at client_frame=%s' % cap_frame,
+                                      flush=True)
+                        else:
+                            if frozen:
+                                frozen = False
+                                pub.set_flags(0)
+                                print('host recovered: frame changed at client_frame=%s' % cap_frame, flush=True)
+                            publish_seq += 1
+                            fnum = cap_frame if cap_frame > last_fnum else last_fnum + 1
+                            last_fnum = fnum
+                            pub.publish(data, src[0], src[1], fmt=0,
+                                        client_frame=fnum, pixel_frame=fnum, flags=0)
+                            published += 1
+                            if worker is not None:
+                                worker.submit(data, prev_data, publish_seq, fnum, fnum)
+                                prev_data = data
+                            dump_every += 1
+                            if a.dump and dump_every >= max(1, int(a.fps)):
+                                dump_every = 0
+                                frame.save(a.dump)
+                            if a.dump_full and not full_saved and full is not None:
+                                full_saved = True
+                                full.convert('RGB').save(a.dump_full)
+                                print('host saved full capture %s %dx%d' % (a.dump_full, src[0], src[1]), flush=True)
         s = feed.status_only()
         if now - last_log >= 2.0 and (a.synthetic or win is not None or published):
             last_log = now

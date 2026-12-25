@@ -22,8 +22,10 @@ ROOT = Path(__file__).resolve().parent
 user32 = ctypes.windll.user32
 
 VK_F8 = 0x77
-VK_1, VK_2, VK_3 = 0x31, 0x32, 0x33
-VK_G, VK_B, VK_L, VK_M = 0x47, 0x42, 0x4C, 0x4D
+VK_F9 = 0x78
+VK_F10 = 0x79
+VK_1, VK_2, VK_3, VK_4 = 0x31, 0x32, 0x33, 0x34
+VK_G, VK_B, VK_L, VK_M, VK_P = 0x47, 0x42, 0x4C, 0x4D, 0x50
 VK_LEFT, VK_RIGHT, VK_ESCAPE = 0x25, 0x27, 0x1B
 VK_CHECK = {'alt': 0x12, 'ctrl': 0x11, 'shift': 0x10}
 
@@ -51,6 +53,9 @@ def main():
     args = ap.parse_args()
 
     guard.check_locks()
+    import process_singleton
+    singleton_tok = process_singleton.claim_singleton('overlay', 'cod_overlay.py')
+    last_singleton_chk = 0.0
     host = None
     if args.host:
         host = subprocess.Popen([sys.executable, str(ROOT / 'cod_live_host.py'),
@@ -78,31 +83,64 @@ def main():
     last_visible = False
     reassert_at = 0.0
     last_game = 0.0
-    dirty = True
+    ui_dirty = True
+    data_dirty = False
+    last_real_stamp = -1
+    last_data_compose = 0.0
     cache = {}
     last_keys = {}
     keys = {
-        '1': VK_1, '2': VK_2, '3': VK_3,
-        'g': VK_G, 'b': VK_B, 'l': VK_L, 'm': VK_M,
+        '1': VK_1, '2': VK_2, '3': VK_3, '4': VK_4,
+        'g': VK_G, 'b': VK_B, 'l': VK_L, 'm': VK_M, 'p': VK_P,
         'left': VK_LEFT, 'right': VK_RIGHT,
         'escape': VK_ESCAPE,
+        'f9': VK_F9, 'f10': VK_F10,
     }
     key_order = list(keys.items())
+    export_keys = ('f9', 'f10')
 
     def handle_key(name):
-        nonlocal dirty, state_key
+        nonlocal ui_dirty, state_key
+        if name == 'f10':
+            try:
+                import perf_snapshot
+                html_path = perf_snapshot.export_html_report()
+                controller.state.toast_text = f'已保存至桌面: {html_path.name}'
+                controller.state.toast_until = time.time() + 4.0
+                ui_dirty = True
+                _log('HTML report saved to Desktop -> %s' % html_path)
+            except Exception as exc:
+                controller.state.toast_text = f'导出失败: {exc}'[:60]
+                controller.state.toast_until = time.time() + 4.0
+                ui_dirty = True
+                _log('HTML export failed: %s' % exc)
+            return
+        if name == 'f9':
+            try:
+                import perf_snapshot
+                dst = perf_snapshot.export_snapshot()
+                controller.state.toast_text = f'已保存快照目录: {dst.name}'
+                controller.state.toast_until = time.time() + 4.0
+                ui_dirty = True
+                _log('snapshot exported -> %s' % dst)
+            except Exception as exc:
+                controller.state.toast_text = f'快照失败: {exc}'[:60]
+                controller.state.toast_until = time.time() + 4.0
+                ui_dirty = True
+                _log('snapshot failed: %s' % exc)
+            return
         if controller.handle_key(name):
-            dirty = True
+            ui_dirty = True
             state_key = None
             _log('key %s -> visible=%s mode=%s channel=%s group=%s expanded=%s' %
                  (name, controller.state.visible, controller.state.mode,
                   controller.state.channel, controller.state.group, controller.state.expanded))
 
     def _click(ctrl, ov, x, y):
-        nonlocal dirty, state_key
+        nonlocal ui_dirty, state_key
         kind = ctrl.handle_click(x, y)
         if kind:
-            dirty = True
+            ui_dirty = True
             state_key = None
             _log('click %s at %d,%d -> visible=%s mode=%s channel=%s group=%s expanded=%s' %
                  (kind, x, y, ctrl.state.visible, ctrl.state.mode,
@@ -110,6 +148,12 @@ def main():
 
     try:
         while True:
+            now_chk = time.time()
+            if now_chk - last_singleton_chk >= 1.0:
+                last_singleton_chk = now_chk
+                if not process_singleton.still_singleton('overlay', singleton_tok):
+                    _log('superseded by newer overlay; exiting')
+                    break
             overlay.pump()
             if overlay.consume_hotkeys():
                 handle_key('f8')
@@ -150,6 +194,14 @@ def main():
                         if latched or (held and not last_keys.get(name)):
                             handle_key(name)
                         last_keys[name] = held
+                else:
+                    # Still allow F9/F10 export while the F8 panel is hidden
+                    for name in export_keys:
+                        vk = keys[name]
+                        held, latched = _key_state(vk)
+                        if latched or (held and not last_keys.get(name)):
+                            handle_key(name)
+                        last_keys[name] = held
             else:
                 # consume pending press latches so keys pressed outside the
                 # game do not fire when focus returns
@@ -161,10 +213,12 @@ def main():
             check_down = _down(VK_CHECK[args.check_key]) if foreground else False
             overlay.set_interactive(bool(controller.state.visible and foreground and check_down))
 
-            row = feed.read()
-            if row:
-                number, pixels, _ = row
-                dirty = True
+            real_stamp = cod_f8.f8_channels.real_state_stamp()
+            if real_stamp == 0:
+                row = feed.read()
+                if row:
+                    number, pixels, _ = row
+                    data_dirty = True
             status = feed.status_only()
             if status.get('pixel_fresh') and status.get('client_fresh'):
                 number = status.get('client_frame', number)
@@ -174,31 +228,45 @@ def main():
             geometry = (cx, cy, cw, ch)
             if geometry != last_geometry:
                 last_geometry = geometry
-                dirty = True
+                ui_dirty = True
+            if real_stamp != last_real_stamp:
+                last_real_stamp = real_stamp
+                data_dirty = True
             st = (status.get('pixel_fresh'), status.get('client_fresh'), status.get('frozen'),
-                  status.get('client_frame'), status.get('age_ms'))
-            if st != state_key:
+                  status.get('client_frame'))
+            if real_stamp == 0 and st != state_key:
                 state_key = st
-                dirty = True
+                data_dirty = True
 
-            if wanted and dirty:
+            now_t = time.time()
+            if controller.state.toast_until > 0 and now_t >= controller.state.toast_until:
+                controller.state.toast_text = ''
+                controller.state.toast_until = 0.0
+                ui_dirty = True
+            if controller.state.paused:
+                should_compose = ui_dirty
+            else:
+                should_compose = ui_dirty or (data_dirty and (now_t - last_data_compose) >= 0.90)
+
+            if wanted and should_compose:
                 image, hits = cod_f8.compose(
                     controller.state, cw, ch,
-                    pixels if (fresh and pixels is not None) else None,
+                    pixels if (fresh and pixels is not None and real_stamp == 0) else None,
                     status, number, cache=cache)
                 controller.hits = hits
                 overlay.set_image(image, cx, cy)
                 overlay.show()
+                ui_dirty = False
+                data_dirty = False
+                last_data_compose = now_t
             elif wanted and not overlay.visible:
                 overlay.show()
 
-            if wanted and overlay.visible and time.time() >= reassert_at:
+            if wanted and overlay.visible and now_t >= reassert_at:
                 overlay.reassert_topmost()
-                reassert_at = time.time() + 1.0
+                reassert_at = now_t + 1.0
 
             if wanted:
-                if dirty:
-                    dirty = False
                 if not last_visible or last_log_key != (geometry, controller.state.mode,
                                                         controller.state.channel, number):
                     last_log_key = (geometry, controller.state.mode, controller.state.channel, number)
@@ -213,7 +281,7 @@ def main():
                     _log('hidden (%s)' %
                          ('disabled' if not controller.state.visible else 'game not foreground'))
                 last_visible = False
-                dirty = True  # compose fresh content before the next show
+                ui_dirty = True  # compose fresh content before the next show
 
             time.sleep(0.04)
     except KeyboardInterrupt:

@@ -51,23 +51,23 @@ def main():
         assert cod_f8.status_text(dict(live, frozen=True), 321)[1] == 'frozen'
         assert cod_f8.status_text(dict(live, pixel_fresh=False, ever_pixel=True), 321)[1] == 'offline'
 
-        # 4x4 overview: opaque tiles, transparent centre, all 13 hit targets.
+        # 4x4 overview: opaque tiles, transparent centre, all 16 hit targets.
         state = cod_f8.F8State(visible=True, mode='grid')
         grid, hits = cod_f8.compose(state, 1280, 720, frame.tobytes(), live, 321)
         assert grid.size == (1280, 720)
         assert grid.getpixel((640, 360))[3] == 0, 'overview centre must be transparent'
         assert grid.getpixel((80, 120))[3] == 255, 'outer tile must be opaque'
         tile_hits = [h for h in hits if h.kind == 'tile']
-        assert len(tile_hits) == 13 and all(h.value in cod_f8.f8_channels.ITEMS for h in tile_hits)
+        assert len(tile_hits) == 16 and all(h.value in cod_f8.f8_channels.ITEMS for h in tile_hits)
         assert any(h.kind == 'mode' and h.value == 'grid' for h in hits)
         grid.save(OUT / 'f8_overview.png')
 
-        # Rail: four rows, material group splits 06A / 06B; centre stays clear.
+        # Rail: four rows for group 1 (B: shading cost); centre stays clear.
         state = cod_f8.F8State(mode='rail', group=1)
         rail, hits = cod_f8.compose(state, 1280, 720, frame.tobytes(), live, 321)
         assert rail.getpixel((300, 360))[3] == 0
         rail_tiles = [h for h in hits if h.kind == 'tile']
-        assert {h.value for h in rail_tiles} == {5, 6, 13, 7, 8}, {h.value for h in rail_tiles}
+        assert {h.value for h in rail_tiles} == {5, 6, 7, 8}, {h.value for h in rail_tiles}
         rail.save(OUT / 'f8_rail.png')
 
         # Single: full overlay, menu fold, missing 04 stays explicit.
@@ -94,12 +94,13 @@ def main():
         ctrl2.change_group(1)
         ctrl2.open_channel(6)
         assert (ctrl2.state.mode, ctrl2.state.channel, ctrl2.state.origin) == ('single', 6, 'rail')
-        assert ctrl2.handle_key('right') and ctrl2.state.channel == 13
+        assert ctrl2.handle_key('right') and ctrl2.state.channel == 7
         assert ctrl2.handle_key('m') and not ctrl2.state.expanded
         assert ctrl2.handle_key('f8') and not ctrl2.state.visible
         assert ctrl2.handle_key('f8') and ctrl2.state.visible
-        assert ctrl2.state.channel == 13 and not ctrl2.state.expanded
+        assert ctrl2.state.channel == 7 and not ctrl2.state.expanded
         assert ctrl2.handle_key('escape') and ctrl2.state.mode == 'rail'
+        assert ctrl2.handle_key('4') and ctrl2.state.group == 3
         assert ctrl2.handle_key('escape') and not ctrl2.state.visible
 
         # Click hit testing on the overview.

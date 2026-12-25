@@ -103,6 +103,9 @@ class F8State:
     channel: int = 4
     group: int = 0
     expanded: bool = True
+    paused: bool = False
+    toast_text: str = ''
+    toast_until: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +174,9 @@ def _scale(cw, ch):
 
 
 def status_text(status, number):
+    real_ok, real_present = f8_channels.real_session_info()
+    if real_ok:
+        return 'COD HQ / ReShade 实时诊断 · 帧 #%d' % (real_present or number), 'live'
     if status.get('frozen'):
         return 'COD HQ / 画面冻结 · 最后帧 #%d' % number, 'frozen'
     fresh = bool(status.get('pixel_fresh'))
@@ -187,6 +193,9 @@ def status_text(status, number):
 
 
 def _fresh(status):
+    real_ok, _ = f8_channels.real_session_info()
+    if real_ok:
+        return True
     if status.get('frozen'):
         return False
     if not status.get('pixel_fresh'):
@@ -244,9 +253,18 @@ def _draw_tile(canvas, draw, rect, item_id, image, status, note, s, *, split=Fal
     _text(draw, x1 - int(8 * s), y1 - label_h // 2, info['num'], nf, GOLD, 'rm')
 
 
-def _load_item(item_id, frame, pixels, fresh, cache):
-    stamp = f8_channels.real_state_stamp()
-    key = (int(item_id), int(frame) if frame is not None else None, bool(fresh), stamp)
+def _load_item(item_id, frame, pixels, fresh, cache, paused=False):
+    if paused and '_stamp' in cache:
+        stamp = cache['_stamp']
+    else:
+        stamp = f8_channels.real_state_stamp()
+        if cache.get('_stamp') != stamp or len(cache) > 40:
+            cache.clear()
+            cache['_stamp'] = stamp
+    if stamp != 0:
+        key = (int(item_id), bool(fresh), stamp)
+    else:
+        key = (int(item_id), int(frame) if frame is not None else None, bool(fresh), stamp)
     if key in cache:
         return cache[key]
     res = f8_channels.load(item_id, frame=frame, pixels=pixels, fresh=fresh)
@@ -291,9 +309,39 @@ def compose(state, cw, ch, pixels, status, number, cache=None):
                            active=True, pad_x=int(10 * s), pad_y=int(7 * s))
     hits.append(Hit('toggle', f8_rect))
     x = f8_rect[2] + int(12 * s)
-    _text(draw, x, header // 2, '渲染缓冲', title_f, INK, 'lm')
-    x += _tbox(draw, '渲染缓冲', title_f)[2] + int(16 * s)
+    _text(draw, x, header // 2, '性能诊断', title_f, INK, 'lm')
+    x += _tbox(draw, '性能诊断', title_f)[2] + int(14 * s)
     _text(draw, x, header // 2, src_txt, small_f, src_col, 'lm')
+    x += _tbox(draw, src_txt, small_f)[2] + int(14 * s)
+    if state.paused:
+        ptxt = '[P 已锁定当前帧]'
+        _text(draw, x, header // 2, ptxt, small_f, GOLD, 'lm')
+        x += _tbox(draw, ptxt, small_f)[2] + int(14 * s)
+    if state.toast_text and time.time() < state.toast_until:
+        ttxt = '✓ ' + state.toast_text
+        _text(draw, x, header // 2, ttxt, small_f, (120, 255, 170, 255), 'lm')
+        x += _tbox(draw, ttxt, small_f)[2] + int(14 * s)
+    perf = f8_channels.load_perf() if fresh else {}
+    if perf:
+        iw, ih = perf.get('full_w', 0), perf.get('full_h', 0)
+        up = perf.get('upscale_pct', 0.0)
+        draws = perf.get('draws', 0) + perf.get('draws_indexed', 0) + perf.get('indirect', 0)
+        vram = perf.get('rt_vram_mb', 0.0)
+        mt = perf.get('micro_tri_pct', None)
+        hud_parts = []
+        if iw and ih:
+            hud_parts.append(f'{iw}x{ih}({up:.0f}%)')
+        if draws:
+            hud_parts.append(f'Draw:{draws}')
+        if vram > 0:
+            hud_parts.append(f'RT:{vram:.0f}MB')
+        if mt is not None:
+            hud_parts.append(f'微三角:{mt:.1f}%')
+        cz = perf.get('center_z_m', 0.0)
+        if cz > 0:
+            hud_parts.append(f'Z:{cz:.1f}m')
+        if hud_parts and cw >= 960:
+            _text(draw, x, header // 2, '  ·  '.join(hud_parts), small_f, GOLD, 'lm')
 
     # right-side mode buttons
     mode_f = _font(max(10, 12 * s), bold=True)
@@ -333,16 +381,16 @@ def compose(state, cw, ch, pixels, status, number, cache=None):
     _rect(draw, (0, ch - footer, cw, ch), fill=BAR)
     draw.line([0, ch - footer, cw, ch - footer], fill=LINE, width=max(1, int(round(s))))
     if state.mode == 'single':
-        hint = 'M 菜单   ← → 通道   Esc 返回'
+        hint = 'M 菜单   ← → 通道   P 锁定/继续   F9 快照   F10 导出HTML到桌面   Esc 返回'
     elif state.mode == 'rail':
-        hint = 'G B L 分组   ← → 通道   Esc 关闭'
+        hint = 'G B L 4 分组   ← → 通道   P 锁定/继续   F9 快照   F10 导出HTML到桌面   Esc 关闭'
     else:
-        hint = '1 2 3 布局   ← → 通道   Alt + 点击检查'
+        hint = '1 2 3 布局   G B L 4 分组   P 锁定/继续   F9 快照   F10 导出HTML到桌面   Alt+点击'
     _text(draw, int(14 * s), ch - footer // 2, hint, small_f, DIM, 'lm')
     # count visible
     available = 0
     for item_id in f8_channels.ORDER:
-        img, st, _, _ = _load_item(item_id, number, pixels, fresh, cache)
+        img, st, _, _ = _load_item(item_id, number, pixels, fresh, cache, paused=state.paused)
         if img is not None:
             available += 1
     _text(draw, cw - int(14 * s), ch - footer // 2,
@@ -361,23 +409,35 @@ def _compose_grid(canvas, draw, state, hits, pixels, status, number, fresh, s,
                   header, footer, gap, cache):
     cw, ch = canvas.size
     x0, y0, x1, y1 = gap, header + gap, cw - gap, ch - footer - gap
-    positions = {1: (0, 0), 2: (0, 1), 3: (0, 2), 4: (0, 3),
-                 5: (1, 0), 7: (2, 0), 8: (2, 3),
-                 9: (3, 0), 10: (3, 1), 11: (3, 2), 12: (3, 3)}
+    # Outer ring = 12 cells holding 16 perf views (center 2x2 stays 100% transparent).
+    # Top row: G1 G2 G3 G4; Bottom row: T1 T2 T3 T4
+    positions = {
+        1: (0, 0), 2: (0, 1), 3: (0, 2), 4: (0, 3),
+        13: (3, 0), 14: (3, 1), 15: (3, 2), 16: (3, 3),
+    }
     for item_id, (row, col) in positions.items():
         rect = _cell_rect(x0, y0, x1, y1, row, col)
-        img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache)
+        img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache, paused=state.paused)
         _draw_tile(canvas, draw, rect, item_id, img, st, note, s)
         hits.append(Hit('tile', rect, item_id))
-    # 06A / 06B share the right cell of row 2, split top/bottom.
-    full = _cell_rect(x0, y0, x1, y1, 1, 3)
-    mid = (full[1] + full[3]) // 2
+    # 4 middle side cells each split top/bottom: (B1/B2), (B3/B4), (L1/L2), (L3/L4)
     split_gap = max(2, int(2 * s))
-    for item_id, rect in ((6, (full[0], full[1], full[2], mid - split_gap // 2)),
-                          (13, (full[0], mid + split_gap // 2, full[2], full[3]))):
-        img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache)
-        _draw_tile(canvas, draw, rect, item_id, img, st, note, s, split=True)
-        hits.append(Hit('tile', rect, item_id))
+    splits = (
+        ((1, 0), 5, 6),
+        ((1, 3), 7, 8),
+        ((2, 0), 9, 10),
+        ((2, 3), 11, 12),
+    )
+    for (row, col), top_id, bot_id in splits:
+        full = _cell_rect(x0, y0, x1, y1, row, col)
+        mid = (full[1] + full[3]) // 2
+        for item_id, rect in (
+            (top_id, (full[0], full[1], full[2], mid - split_gap // 2)),
+            (bot_id, (full[0], mid + split_gap // 2, full[2], full[3])),
+        ):
+            img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache, paused=state.paused)
+            _draw_tile(canvas, draw, rect, item_id, img, st, note, s, split=True)
+            hits.append(Hit('tile', rect, item_id))
 
 
 def _compose_rail(canvas, draw, state, hits, pixels, status, number, fresh, s,
@@ -391,7 +451,7 @@ def _compose_rail(canvas, draw, state, hits, pixels, status, number, fresh, s,
     row_h = (rail_y1 - rail_y0) / max(1, len(f8_channels.RAIL_ROWS[state.group]))
     group_buttons = []
     for i, name in enumerate(f8_channels.GROUP_NAMES):
-        label = '%s %s' % ('GBL'[i], name)
+        label = '%s %s' % (f8_channels.GROUP_KEYS[i], name)
         group_buttons.append((i, label))
     # group buttons sit just left of the rail
     gx = rail_x0 - gap
@@ -415,13 +475,13 @@ def _compose_rail(canvas, draw, state, hits, pixels, status, number, fresh, s,
             sgap = max(2, int(2 * s))
             for item_id, rect in ((choices[0], (rail_x0, ry0, cw, mid - sgap // 2)),
                                   (choices[1], (rail_x0, mid + sgap // 2, cw, ry1))):
-                img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache)
+                img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache, paused=state.paused)
                 _draw_tile(canvas, draw, rect, item_id, img, st, note, s, split=True)
                 hits.append(Hit('tile', rect, item_id))
         else:
             item_id = choices[0]
             rect = (rail_x0, ry0, cw, ry1)
-            img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache)
+            img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache, paused=state.paused)
             _draw_tile(canvas, draw, rect, item_id, img, st, note, s)
             hits.append(Hit('tile', rect, item_id))
 
@@ -439,35 +499,59 @@ def _compose_single(canvas, draw, state, hits, pixels, status, number, fresh, s,
           '缓冲列表  ‹ 收起 M' if state.expanded else '展开 M ›', f_fold, INK, 'lm')
     hits.append(Hit('fold', fold_rect))
     if state.expanded:
-        y = fold_rect[3] + int(4 * s)
-        opt_f = _font(max(9, 12 * s))
-        grp_f = _font(max(8, 10 * s), bold=True)
-        row_h = max(22, int(28 * s))
+        y0_list = fold_rect[3] + max(2, int(4 * s))
+        avail_h = max(120, bottom - y0_list - 2)
+        n_grp = len(f8_channels.GROUPS)
+        n_items = sum(len(g) for g in f8_channels.GROUPS)
+        # Base proportions that scale down uniformly so all 16 items always fit on 1 page
+        grp_h = max(16, int(24 * s))
+        grp_gap = max(1, int(3 * s))
+        row_h = max(16, int(28 * s))
+        row_gap = max(1, int(2 * s))
+        total_need = n_grp * (grp_h + grp_gap) + n_items * (row_h + row_gap)
+        if total_need > avail_h:
+            fit_scale = avail_h / float(total_need)
+            grp_h = max(11, int(grp_h * fit_scale))
+            grp_gap = max(0, int(grp_gap * fit_scale))
+            row_h = max(12, int(row_h * fit_scale))
+            row_gap = max(0, int(row_gap * fit_scale))
+            while (n_grp * (grp_h + grp_gap) + n_items * (row_h + row_gap)) > avail_h and row_h > 10:
+                if row_gap > 0:
+                    row_gap -= 1
+                elif grp_gap > 0:
+                    grp_gap -= 1
+                elif grp_h > 10:
+                    grp_h -= 1
+                else:
+                    row_h -= 1
+        opt_f = _font(max(8, min(12 * s, row_h * 0.68)))
+        grp_f = _font(max(8, min(10 * s, grp_h * 0.66)), bold=True)
+        y = y0_list
         for gi, items in enumerate(f8_channels.GROUPS):
-            _text(draw, gap + int(12 * s), y + row_h // 2,
-                  ('几何与植被', 'G-Buffer 与材质', '光照与反射')[gi], grp_f, DIM, 'lm')
-            y += max(20, int(24 * s))
+            _text(draw, gap + int(12 * s), y + grp_h // 2,
+                  '%s · %s' % (f8_channels.GROUP_KEYS[gi], f8_channels.GROUP_NAMES[gi]), grp_f, DIM, 'lm')
+            y += grp_h
             for item_id in items:
                 info = f8_channels.item(item_id)
-                r = (gap + int(4 * s), y, gap + chooser_w - int(4 * s), y + row_h)
+                r = (gap + int(4 * s), y, gap + chooser_w - int(4 * s), min(bottom, y + row_h))
                 _rect(draw, r, fill=(19, 54, 50, 255) if item_id == state.channel else (8, 20, 31, 255),
                       outline=(68, 141, 128, 255) if item_id == state.channel else None)
                 _text(draw, r[0] + int(9 * s), (r[1] + r[3]) // 2,
                       '%s  %s' % (info['num'], info['name']), opt_f,
                       SIGNAL if item_id == state.channel else INK, 'lm')
                 hits.append(Hit('channel', r, item_id))
-                y += row_h + max(1, int(2 * s))
-            y += int(3 * s)
+                y += row_h + row_gap
+            y += grp_gap
     # selected image
     ax0 = gap + chooser_w + gap
     ax1 = cw - gap
     ay0, ay1 = top, bottom
     item_id = state.channel
-    img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache)
+    img, st, note, _ = _load_item(item_id, number, pixels, fresh, cache, paused=state.paused)
     info = f8_channels.item(item_id)
     draw_rect = (ax0, ay0, ax1, ay1)
     _rect(draw, draw_rect, fill=DARK)
-    meta_h = max(64, int(86 * s))
+    meta_h = max(78, int(98 * s))
     area_h = ay1 - ay0 - meta_h
     if img is not None:
         th = _fit(img, ax1 - ax0 - int(2 * gap), area_h - int(2 * gap))
@@ -480,16 +564,20 @@ def _compose_single(canvas, draw, state, hits, pixels, status, number, fresh, s,
               '%s  %s' % (info['num'], info['name']), f1, GOLD, 'mm')
         _text(draw, (ax0 + ax1) // 2, ay0 + area_h // 2 + int(18 * s),
               '%s · %s' % (st, note), _font(max(10, 12 * s)), DIM, 'mm')
-    # metadata strip
+    # metadata strip with performance question + fixed color legend
     my0 = ay1 - meta_h
     _rect(draw, (ax0, my0, ax1, ay1), fill=BAR)
     draw.line([ax0, my0, ax1, my0], fill=LINE)
-    _text(draw, ax0 + int(12 * s), my0 + int(18 * s),
-          '%s  %s  /  %s' % (info['num'], info['name'], info['english']),
-          _font(max(11, 14 * s), bold=True), INK, 'lm')
-    _text(draw, ax0 + int(12 * s), my0 + int(42 * s),
-          '%s · %s · %s' % (st, info['units'], note),
-          _font(max(9, 11 * s)), GOLD if st == '未输出' else DIM, 'lm')
+    _text(draw, ax0 + int(12 * s), my0 + int(16 * s),
+          '%s  %s  /  %s   —   %s' % (info['num'], info['name'], info['english'], info.get('question', '')),
+          _font(max(10, 13 * s), bold=True), INK, 'lm')
+    _text(draw, ax0 + int(12 * s), my0 + int(40 * s),
+          '%s · [%s] · %s' % (st, info['units'], note),
+          _font(max(9, 11 * s)), GOLD if st == '未输出' else SIGNAL, 'lm')
+    if info.get('legend'):
+        _text(draw, ax0 + int(12 * s), my0 + int(62 * s),
+              '色标: %s' % info['legend'],
+              _font(max(9, 10 * s)), DIM, 'lm')
     hits.append(Hit('tile', draw_rect, item_id))
 
 
@@ -524,7 +612,7 @@ class Controller:
         self.state.channel = int(item_id)
 
     def change_group(self, group):
-        if 0 <= int(group) <= 2:
+        if 0 <= int(group) < len(f8_channels.GROUPS):
             self.state.group = int(group)
             self.state.origin = 'rail'
             self.state.mode = 'rail'
@@ -572,12 +660,16 @@ class Controller:
             self.change_group(1); return True
         if key == 'l':
             self.change_group(2); return True
+        if key == '4':
+            self.change_group(3); return True
         if key == 'left':
             self.step(-1); return True
         if key == 'right':
             self.step(1); return True
         if key == 'm':
             self.fold_menu(); return True
+        if key == 'p':
+            self.state.paused = not self.state.paused; return True
         if key == 'escape':
             self.back(); return True
         return False

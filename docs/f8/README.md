@@ -1,5 +1,7 @@
 # F8 渲染缓冲面板 · 界面与交互设计
 
+> **最新实现（v4 / 16 视图性能诊断）**：面板已按 `COD_RDC_cod_frame5081.rdc` DXIL 实证重构为 **4 组 × 4 项 = 16 项 TA/引擎性能诊断视图**（`G / B / L / 4`），并配备 `CodLive.addon64 v3.3` 零卡顿轮询采集、单实例守护、`P` 键锁帧与 **`F10` 单文件 HTML 报告直存桌面**。完整实现与设计说明请先看 [COD_F8_Architecture_and_Design.md](COD_F8_Architecture_and_Design.md) 与 [COD_Perf_Buffer_Spec.md](COD_Perf_Buffer_Spec.md)。下文保留初版原型与交互评审规范。
+
 **打开 F8，画面保持原来的大小和位置。** 缓冲缩略图覆盖四周，准星和中央视野留给游戏。需要检查细节时，点开单个通道，按 Esc 返回原来的布局和分组。
 
 [下载交互原型](F8-Three-Modes.html) · [三种布局](#overview) · [操作与返回](#controls) · [通道与状态](#channels) · [深度检查窗口](#debugger) · [验收](#verification)

@@ -1,9 +1,30 @@
-"""Decode CodLive.addon64 v2 runtime buffers into PNGs and state.json for F8.
+"""Decode CodLive.addon64 v3 runtime performance buffers into PNGs + state.json for F8.
 
-Reads Desktop/cod_live_capture/manifest.json emitted by CodLive.addon64 v2
-(role-tagged via hardware dimensions/format/layers + RTV MRT binding signatures,
-zero slot-index guessing) and decodes each verified IW9 engine buffer using the
-exact shader math verified against COD_RDC_cod_frame1759.rdc.
+Implements all 16 TA / Engine Performance Diagnostic views verified via Bread AI
+DXIL disassembly on COD_RDC_cod_frame5081.rdc (2288x960 DLSS internal, 1144x480
+half-res 4x MSAA, 3440x1440 output):
+  Group G (Geometry & LOD):
+    1  G1 Mesh Cluster LOD & distance bands (VIS_ID_X4 + FLOATZ_1920)
+    2  G2 Far Proxy / Pipeline Pool (VIS_ID_X4 bit4 + Z>=35m)
+    3  G3 Triangle Density / Micro-triangle 8x8 tiles (VIS_ID_X4 bits [31:6])
+    4  G4 Linear Depth FloatZ (metric meters)
+  Group B (Shading Cost):
+    5  B1 VBR Shading Queue density (VBR_QUEUE_ARR3, arr=3)
+    6  B2 Software VRS shading rate (VRS_RATE 3-bit popcount)
+    7  B3 4x MSAA Edge Complexity (VIS_ID_X4 bits [3:1] lossless edge count)
+    8  B4 Forward / Translucency coverage (FORWARD_X4)
+  Group L (Lighting, Shadows & Probes):
+    9  L1 Diffuse Irradiance Envelope & 3D Lightgrid specs (MAT_RT1 + perf.json)
+    10 L2 CSM Shadow Atlas & Budget (SHADOW_CSM or SUNVIS+perf.json card)
+    11 L3 Sun Visibility (SUNVIS_ARR4, 2x2 deinterleaved)
+    12 L4 GTAO (GTAO_BENT_ARR4 lo8, 2x2 deinterleaved)
+  Group 4 (Temporal, Upscaling & Bandwidth):
+    13 T1 Motion Vectors in screen pixels (VELOCITY_1920)
+    14 T2 Volumetric Fog 1/4-res nearest-neighbor (FOG_QUARTER)
+    15 T3 Cluster / Draw batching granularity (VIS_ID_X4 cluster_id hash)
+    16 T4 RT VRAM & Resolution Ledger card (perf.json)
+  Reference view:
+    17 06B GTAO Bent Normal (GTAO_BENT_ARR4 hi16)
 """
 import json
 import math
@@ -12,7 +33,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parent
 
@@ -29,14 +50,20 @@ MANIFEST = CAP / 'manifest.json'
 OUT = ROOT / 'output' / 'cod_hq_live' / 'live_buffers'
 STATE = OUT / 'state.json'
 
-# Core roles decoded every frame for low-latency F8 real-time display (<150ms/tick)
 CORE_ROLES = {
     'FLOATZ_1920',
+    'VIS_ID_X4',
     'GEOM_NORMAL_X4',
     'GTAO_BENT_ARR4',
     'SUNVIS_ARR4',
+    'VRS_RATE',
+    'VBR_QUEUE_ARR3',
+    'FOG_QUARTER',
     'MAT_RT0',
     'MAT_RT1',
+    'FORWARD_X4',
+    'VELOCITY_1920',
+    'SHADOW_CSM',
 }
 
 BPP = {
@@ -50,13 +77,95 @@ BPP = {
     49: 2,   # R8G8_UNORM
     51: 2,   # R8G8_SNORM
     54: 2,   # R16_FLOAT
+    55: 2,   # D16_UNORM
+    56: 2,   # R16_UNORM
     57: 2,   # R16_UINT
     61: 1,   # R8_UNORM
     62: 1,   # R8_UINT
 }
 
-_SLOT_CACHE = {}  # (slot, mtime_ns) -> rec
+# Fixed, cross-project comparable palettes (RGB 0..255). Never auto-stretched.
+PERF_PALETTES = {
+    # G1 Mesh Cluster LOD / distance bands: LOD0..LOD4
+    'lod_bands': np.array([
+        [18, 22, 30],     # 0: sky / invalid
+        [59, 130, 246],   # 1: LOD0 (<8m) blue
+        [34, 197, 94],    # 2: LOD1 (8-20m) green
+        [234, 179, 8],    # 3: LOD2 (20-45m) yellow
+        [249, 115, 22],   # 4: LOD3 (45-90m) orange
+        [239, 68, 68],    # 5: LOD4 (>90m) red
+    ], dtype=np.uint8),
+    # G3 Triangle density (full-res equivalent px/tri per 8x8 tile)
+    'tri_density': np.array([
+        [16, 20, 28],     # 0: empty / sky
+        [239, 68, 68],    # 1: <1.0 px/tri RED (severe micro-triangle quad waste)
+        [249, 115, 22],   # 2: 1-4 px/tri ORANGE
+        [234, 179, 8],    # 3: 4-16 px/tri YELLOW
+        [34, 197, 94],    # 4: 16-64 px/tri GREEN
+        [59, 130, 246],   # 5: >64 px/tri BLUE (coarse / efficient)
+    ], dtype=np.uint8),
+    # B2 Software VRS shaded samples per 2x2 quad (1..4)
+    'vrs_samples': np.array([
+        [16, 20, 28],     # 0: unused
+        [59, 130, 246],   # 1: 1 sample (2x2 coarse, saves 75%)
+        [34, 197, 94],    # 2: 2 samples (1x2/2x1, saves 50%)
+        [234, 179, 8],    # 3: 3 samples (mixed)
+        [239, 68, 68],    # 4: 4 samples (1x1 full rate)
+    ], dtype=np.uint8),
+    # B3 4x MSAA unique sample count (1..4)
+    'msaa_edges': np.array([
+        [16, 20, 28],     # 0: unused
+        [36, 52, 74],     # 1: 1 unique sample (flat interior)
+        [34, 211, 238],   # 2: 2 unique samples (simple edge)
+        [251, 191, 36],   # 3: 3 unique samples (corner / foliage)
+        [244, 63, 94],    # 4: 4 unique samples (worst-case edge)
+    ], dtype=np.uint8),
+    # G2 Proxy / Pipeline pool
+    'proxy_pool': np.array([
+        [16, 20, 28],     # 0: sky / invalid
+        [59, 130, 246],   # 1: pool 0 (near/dynamic/default)
+        [45, 212, 191],   # 2: pool 1 (static/alternate pool)
+        [250, 204, 21],   # 3: far-field >=35m proxy band
+    ], dtype=np.uint8),
+}
+
+_SLOT_CACHE = {}
+_CARD_CACHE = {}
+_ROLE_LOCK = {}
+_EMA_STATE = {}
 _TICK = 0
+
+_EMA_FLOAT_KEYS = (
+    'frame_ms', 'fps', 'addon_gpu_ms',
+    'micro_tri_pct', 'msaa_edge_pct', 'proxy_pct', 'proxy_takeover_p10_m',
+    'vrs_coarse_pct', 'trans_cov_pct', 'vel_p50_px', 'vel_p99_px',
+    'center_z_m', 'center_px_per_tri', 'z_p1_m', 'z_p50_m', 'z_p99_m',
+    'avg_px_per_cluster',
+)
+_EMA_INT_KEYS = (
+    'draws', 'draws_indexed', 'indirect', 'dispatches',
+    'shadow_draws', 'prepass_draws', 'opaque_draws', 'trans_draws',
+    'visible_clusters',
+)
+
+
+def reset_caches():
+    """Clear decoder, card, sticky-role, and EMA caches."""
+    _SLOT_CACHE.clear()
+    _CARD_CACHE.clear()
+    _ROLE_LOCK.clear()
+    _EMA_STATE.clear()
+
+
+def _font(size, bold=False):
+    for name in (['msyhbd.ttc', 'simhei.ttf'] if bold else ['msyh.ttc', 'arial.ttf']):
+        p = Path(r'C:\Windows\Fonts') / name
+        if p.is_file():
+            try:
+                return ImageFont.truetype(str(p), int(size))
+            except Exception:
+                pass
+    return ImageFont.load_default()
 
 
 def _rows_layers(raw, w, h, bpp, pitch=0, layers=1):
@@ -67,7 +176,10 @@ def _rows_layers(raw, w, h, bpp, pitch=0, layers=1):
     if pitch < w * bpp or len(raw) < slice_bytes * layers:
         return None
     buf = np.frombuffer(raw, dtype=np.uint8, count=slice_bytes * layers)
-    return buf.reshape(layers, h, pitch)[:, :, :w * bpp]
+    arr = buf.reshape(layers, h, pitch)
+    if pitch == w * bpp:
+        return arr
+    return np.ascontiguousarray(arr[:, :, :w * bpp])
 
 
 def _deinterleave_2x2(arr4):
@@ -89,7 +201,7 @@ def _hdr(a):
 
 
 def _oct16(u16):
-    """Exact inverse of IW9 5377_geom_ps & 7653 cs_gtao 16-bit octahedral packing."""
+    """Exact inverse of IW9 PS 18392 & cs_gtao 16-bit octahedral packing."""
     v = np.asarray(u16, dtype=np.int32)
     x = (v & 255).astype('f') / 127.5 - 1.0
     y = ((v >> 8) & 255).astype('f') / 127.5 - 1.0
@@ -103,56 +215,88 @@ def _oct16(u16):
     return rgb
 
 
+def _view_2d(rows, dtype, h, w, channels=0):
+    """Zero-copy typed view over contiguous rows (avoids .tobytes() allocation)."""
+    arr = rows.view(dtype) if rows.flags.c_contiguous else np.ascontiguousarray(rows).view(dtype)
+    return arr.reshape((h, w, channels) if channels else (h, w))
+
+
 def _decode_r11g11b10(rows, w, h):
-    v = np.frombuffer(rows.tobytes(), dtype='<u4').reshape(h, w)
+    v = _view_2d(rows, '<u4', h, w)
     r = ((v & 0x7FF) << 4).astype('<u2').view('<f2').astype('f')
     g = (((v >> 11) & 0x7FF) << 4).astype('<u2').view('<f2').astype('f')
     b = (((v >> 22) & 0x3FF) << 5).astype('<u2').view('<f2').astype('f')
     return np.stack([r, g, b], axis=-1)
 
 
-def _decode_floatz_linear(rows, w, h):
-    """Decode IW9 1920x1088 R16_FLOAT FloatZ into exact metric linear Z (meters).
+def _hsv_to_rgb(h, s, v):
+    h6 = (np.asarray(h, dtype='f') % 1.0) * 6.0
+    r = np.clip(np.abs(h6 - 3.0) - 1.0, 0.0, 1.0)
+    g = np.clip(2.0 - np.abs(h6 - 2.0), 0.0, 1.0)
+    b = np.clip(2.0 - np.abs(h6 - 4.0), 0.0, 1.0)
+    rgb = np.stack([r, g, b], axis=-1)
+    return v[..., None] * (1.0 - s[..., None] * (1.0 - rgb))
 
-    Verified by Bread AI (frame1759 EID 6422 cs_resolve_floatz_full_velocity + CBuffer 871,
-    112,125-pixel check against D32S8 yields std=0.00024 in):
-      - d <= 0.984375 (F >= -1.0): z_in = (F + 1.0) / 0.0138
-      - d >  0.984375 (F <  -1.0): z_in = 66193.5 / max(681.333 - F, 1e-3)
-      - z_m = z_in * 0.0254  (1 inch = 0.0254 m; near plane ~0.100 m)
-    Note: objects closer than 1.84m (72.46 in, e.g. FPS viewmodel weapons/walls) have
-    F in [-1.0, 0.0], which MUST be treated as valid near depth, NOT discarded!
-    """
-    f = np.frombuffer(rows.tobytes(), dtype='<f2').reshape(h, w).astype('f')
+
+_CLUSTER_LUT = np.uint8(
+    np.clip(
+        _hsv_to_rgb(
+            (np.arange(256, dtype=np.float32) * 0.61803398875) % 1.0,
+            np.full(256, 0.72, dtype=np.float32),
+            np.full(256, 0.90, dtype=np.float32),
+        ),
+        0.0,
+        1.0,
+    ) * 255
+)
+
+
+def _thermal_rgb(t):
+    """Fixed blue -> cyan -> green -> yellow -> red thermal ramp for t in [0, 1]."""
+    t = np.clip(t, 0.0, 1.0)
+    r = np.clip(1.5 - np.abs(4.0 * t - 3.0), 0.0, 1.0)
+    g = np.clip(1.5 - np.abs(4.0 * t - 2.0), 0.0, 1.0)
+    b = np.clip(1.5 - np.abs(4.0 * t - 1.0), 0.0, 1.0)
+    return np.stack([r, g, b], axis=-1)
+
+
+def vrs_code_to_samples(codes):
+    """Exact IW9 cs_vrs_with_vbr_batching (EID 13930) 3-bit VRS code -> 2x2 shaded samples (1..4)."""
+    c = np.asarray(codes, dtype=np.uint8) & 7
+    mask = np.where(c == 7, 15, ((c << 1) & 14) | 1).astype(np.uint8)
+    pop = ((mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + ((mask >> 3) & 1)).astype(np.uint8)
+    return pop
+
+
+def _compute_floatz_meters(rows, w, h):
+    f = _view_2d(rows, '<f2', h, w)
     if w >= 1600 and h >= 800:
         f = f[0::2, 0::2]
-        w, h = f.shape[1], f.shape[0]
-    finite = np.isfinite(f)
-    valid = finite & (f < 60000.0) & (f > -65000.0)
-    valid_pct = float(valid.mean() * 100.0)
-    if valid_pct < 0.05:
-        return None, {'valid_pct': valid_pct}
-
+    f = f.astype('f')
+    valid = np.isfinite(f) & (f < 60000.0) & (f > -65000.0)
     f_safe = np.where(valid, f, 0.0)
-    near_branch = f_safe < -1.0
-    z_in = np.where(near_branch,
+    z_in = np.where(f_safe < -1.0,
                     66193.5 / np.maximum(681.333 - f_safe, 1e-3),
                     np.maximum((f_safe + 1.0) / 0.0138, 1e-3))
-    z_m = z_in * 0.0254  # meters
+    z_m = z_in * 0.0254
+    return z_m, valid
+
+
+def _decode_floatz_linear(rows, w, h):
+    z_m, valid = _compute_floatz_meters(rows, w, h)
+    valid_pct = float(valid.mean() * 100.0)
+    if valid_pct < 0.05:
+        return None, {}, None, None
 
     zv = z_m[valid]
     p1, p50, p99 = [float(x) for x in np.percentile(zv, [1, 50, 99])]
-
-    # Physically grounded log-distance display (near bright, far dark, sky black):
-    # preserves close viewmodel/character detail AND mid/far building silhouettes.
-    z_near = max(0.05, p1 * 0.85)
-    z_far = max(p99 * 1.15, z_near + 0.5)
-    if z_far - z_near <= 2.5:
-        disp = np.where(valid, 1.0 - np.clip((z_m - z_near) / max(z_far - z_near, 1e-4), 0.0, 1.0) * 0.90, 0.0)
-    else:
-        scale = 2.0 / max(p50 - z_near, 0.35)
-        denom = math.log1p(max(z_far - z_near, 1.0) * scale)
-        norm = np.log1p(np.maximum(z_m - z_near, 0.0) * scale) / max(denom, 1e-5)
-        disp = np.where(valid, 1.0 - np.clip(norm, 0.0, 1.0) * 0.92, 0.0)
+    # Fixed physical logarithmic exposure curve (0.15m .. 200m): prevents brightness pumping on camera turn
+    z_near = 0.15
+    z_far = 200.0
+    mid_scale = 0.35
+    denom = math.log1p((z_far - z_near) * mid_scale)
+    norm = np.log1p(np.maximum(z_m - z_near, 0.0) * mid_scale) / denom
+    disp = np.where(valid, 1.0 - np.clip(norm, 0.0, 1.0) * 0.92, 0.0)
     rgb = np.dstack([disp, disp, disp])
     im = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
     stats = {
@@ -163,60 +307,408 @@ def _decode_floatz_linear(rows, w, h):
         'z_p99_m': round(p99, 3),
         'unit': 'm',
     }
-    return im, stats
+    return im, stats, z_m, valid
 
 
-def _decode_slot(ent, cap_dir=None):
-    """Decode a manifest slot entry -> dict of {subkey: PIL.Image}, stats."""
+def compute_vis_metrics(vis_u32, z_m=None, z_valid=None):
+    """Pure-NumPy decoder for VIS_ID_X4 (verified on EID 11065 VS 18390 + PS 18392).
+
+    Returns dict of images {'g1_lod', 'g2_proxy', 'g3_tri', 'b3_msaa', 't3_cluster'} and stats.
+    """
+    h, w = vis_u32.shape
+    valid = (vis_u32 & 1) == 1
+    valid_pct = float(valid.mean() * 100.0)
+    if valid_pct < 0.05:
+        return {}, {'valid_pct': round(valid_pct, 2)}
+
+    cluster_id = vis_u32 >> 12
+    tri_uid = vis_u32 >> 6
+    pool_flag = (vis_u32 >> 4) & 1
+
+    # B3: 4x MSAA unique sample count packed into bits [3:1] by g_csVis
+    packed_edges = (vis_u32 >> 1) & 3
+    if packed_edges.max() > 0:
+        uniq_samples = np.where(valid, packed_edges + 1, 0).astype(np.uint8)
+    else:
+        # Offline raw DDS fallback (bits [3:1] are 0): approximate edge count via 4-neighbor diff
+        diff = np.zeros((h, w), dtype=np.uint8)
+        diff[:, :-1] += (tri_uid[:, :-1] != tri_uid[:, 1:])
+        diff[:, 1:] += (tri_uid[:, 1:] != tri_uid[:, :-1])
+        diff[:-1, :] += (tri_uid[:-1, :] != tri_uid[1:, :])
+        diff[1:, :] += (tri_uid[1:, :] != tri_uid[:-1, :])
+        uniq_samples = np.where(valid, np.clip(1 + (diff > 0) + (diff >= 2) + (diff >= 3), 1, 4), 0).astype(np.uint8)
+
+    msaa_edge_pct = float((uniq_samples[valid] > 1).mean() * 100.0)
+    b3_rgb = PERF_PALETTES['msaa_edges'][np.clip(uniq_samples, 0, 4)]
+
+    # G3: 8x8 tile triangle density (vectorized NumPy unique count, ~90x faster than Python loop)
+    tile = 8
+    th, tw = h // tile, w // tile
+    tri_crop = tri_uid[:th * tile, :tw * tile]
+    val_crop = valid[:th * tile, :tw * tile]
+    sentinel = np.uint32(0xFFFFFFFF)
+    tri_masked = np.where(val_crop, tri_crop, sentinel)
+    blocks = tri_masked.reshape(th, tile, tw, tile).transpose(0, 2, 1, 3).reshape(th, tw, tile * tile)
+    val_blocks = val_crop.reshape(th, tile, tw, tile).transpose(0, 2, 1, 3).reshape(th, tw, tile * tile)
+    vcount = val_blocks.sum(axis=-1, dtype=np.int32)
+    s_blocks = np.sort(blocks, axis=-1)
+    utris = (s_blocks[..., 0] != sentinel).astype(np.int32) + (
+        (s_blocks[..., 1:] != s_blocks[..., :-1]) & (s_blocks[..., 1:] != sentinel)
+    ).sum(axis=-1, dtype=np.int32)
+
+    px_per_tri_tile = np.where(vcount > 0, (vcount.astype(np.float32) * 4.0) / np.maximum(utris, 1), 0.0).astype(np.float32)
+    tri_bins = np.zeros((th, tw), dtype=np.uint8)
+    has_val = vcount > 0
+    tri_bins = np.where(~has_val, 0,
+                        np.where(px_per_tri_tile < 1.0, 1,
+                                 np.where(px_per_tri_tile <= 4.0, 2,
+                                          np.where(px_per_tri_tile < 16.0, 3,
+                                                   np.where(px_per_tri_tile < 64.0, 4, 5))))).astype(np.uint8)
+    valid_tiles = int(has_val.sum())
+    red_orange_tiles = int(((tri_bins == 1) | (tri_bins == 2)).sum())
+
+    tri_full = np.repeat(np.repeat(tri_bins, tile, axis=0), tile, axis=1)
+    tri_map = np.zeros((h, w), dtype=np.uint8)
+    tri_map[:tri_full.shape[0], :tri_full.shape[1]] = tri_full
+    g3_rgb = PERF_PALETTES['tri_density'][tri_map]
+    micro_tri_pct = float(100.0 * red_orange_tiles / max(valid_tiles, 1))
+
+    # Match depth dimensions if provided
+    z_aligned = None
+    if z_m is not None:
+        if z_m.shape == (h, w):
+            z_aligned = z_m
+        else:
+            yi = np.linspace(0, z_m.shape[0] - 1, h).astype(np.int32)
+            xi = np.linspace(0, z_m.shape[1] - 1, w).astype(np.int32)
+            z_aligned = z_m[np.ix_(yi, xi)]
+
+    # T3: Cluster / Draw batching granularity (fast integer Knuth hash + 256-entry LUT)
+    valid_clusters = cluster_id[valid]
+    if z_aligned is None:
+        uniq_clusters, inv = np.unique(valid_clusters, return_inverse=True)
+    else:
+        uniq_clusters = np.unique(valid_clusters)
+        inv = None
+    n_clusters = int(uniq_clusters.size)
+    avg_px_cluster = float((valid.sum() * 4.0) / max(n_clusters, 1))
+    lut_idx = (((cluster_id.astype(np.uint64) * np.uint64(2654435761)) >> np.uint64(24)) & np.uint64(0xFF)).astype(np.uint8)
+    t3_u8 = np.where(valid[..., None], _CLUSTER_LUT[lut_idx], np.uint8(20))
+
+    # G1: Mesh Cluster LOD / Distance Bands + cluster silhouette borders
+    lod_band = np.zeros((h, w), dtype=np.uint8)
+    if z_aligned is not None:
+        lod_band = np.where(
+            ~valid, 0,
+            np.where(z_aligned < 8.0, 1,
+                     np.where(z_aligned < 20.0, 2,
+                              np.where(z_aligned < 45.0, 3,
+                                       np.where(z_aligned < 90.0, 4, 5))))
+        ).astype(np.uint8)
+    else:
+        # Fallback when FloatZ absent: bucket by cluster screen pixel coverage
+        counts = np.bincount(inv)
+        px_per_c = np.zeros(n_clusters, dtype=np.float32)
+        px_per_c[:] = counts * 4.0
+        cl_map = np.zeros((h, w), dtype=np.float32)
+        cl_map[valid] = px_per_c[inv]
+        lod_band = np.where(
+            ~valid, 0,
+            np.where(cl_map >= 4000, 1,
+                     np.where(cl_map >= 1000, 2,
+                              np.where(cl_map >= 250, 3,
+                                       np.where(cl_map >= 64, 4, 5))))
+        ).astype(np.uint8)
+    g1_rgb = PERF_PALETTES['lod_bands'][lod_band].copy()
+    # Darken cluster edges for readability
+    c_edge = np.zeros((h, w), dtype=bool)
+    c_edge[:, :-1] |= (cluster_id[:, :-1] != cluster_id[:, 1:]) & valid[:, :-1]
+    c_edge[:-1, :] |= (cluster_id[:-1, :] != cluster_id[1:, :]) & valid[:-1, :]
+    g1_rgb[c_edge] = (g1_rgb[c_edge] * 0.45).astype(np.uint8)
+
+    # G2: Far Proxy / Pipeline Pool (bit 4 + far field >=35m)
+    proxy_band = np.where(~valid, 0, np.where(pool_flag == 1, 2, 1)).astype(np.uint8)
+    proxy_takeover_p10_m = 0.0
+    if z_aligned is not None:
+        far_mask = valid & (z_aligned >= 35.0)
+        proxy_band = np.where(far_mask, 3, proxy_band).astype(np.uint8)
+        pool1_mask = valid & (pool_flag == 1)
+        if pool1_mask.any():
+            proxy_takeover_p10_m = float(np.percentile(z_aligned[pool1_mask], 10))
+        elif far_mask.any():
+            proxy_takeover_p10_m = float(np.percentile(z_aligned[far_mask], 10))
+    proxy_pct = float(((proxy_band[valid] >= 2).mean()) * 100.0)
+    g2_rgb = PERF_PALETTES['proxy_pool'][proxy_band]
+
+    # Crosshair readout at screen center
+    cy, cx = h // 2, w // 2
+    c_valid = bool(valid[cy, cx])
+    c_cluster = int(cluster_id[cy, cx]) if c_valid else -1
+    c_z_m = round(float(z_aligned[cy, cx]), 2) if (z_aligned is not None and c_valid) else 0.0
+    c_ppt = round(float(px_per_tri_tile[min(cy // tile, th - 1), min(cx // tile, tw - 1)]), 2) if c_valid else 0.0
+    c_cluster_px = int((cluster_id == c_cluster).sum() * 4) if c_valid else 0
+
+    imgs = {
+        'g1_lod': Image.fromarray(g1_rgb),
+        'g2_proxy': Image.fromarray(g2_rgb),
+        'g3_tri': Image.fromarray(g3_rgb),
+        'b3_msaa': Image.fromarray(b3_rgb),
+        't3_cluster': Image.fromarray(t3_u8),
+    }
+    stats = {
+        'valid_pct': round(valid_pct, 2),
+        'visible_clusters': n_clusters,
+        'avg_px_per_cluster': round(avg_px_cluster, 1),
+        'micro_tri_pct': round(micro_tri_pct, 2),
+        'msaa_edge_pct': round(msaa_edge_pct, 2),
+        'proxy_pct': round(proxy_pct, 2),
+        'proxy_takeover_p10_m': round(proxy_takeover_p10_m, 1),
+        'center_valid': c_valid,
+        'center_cluster_id': c_cluster,
+        'center_cluster_px': c_cluster_px,
+        'center_px_per_tri': c_ppt,
+        'center_z_m': c_z_m,
+        'lod_band_pct': {
+            f'LOD{i}': round(float((lod_band[valid] == i + 1).mean() * 100.0), 1)
+            for i in range(5)
+        },
+    }
+    return imgs, stats
+
+
+def _render_csm_card(sunvis_img, perf):
+    """Render L2 CSM Shadow Budget & Cascade Diagnostic card (safe live fallback for D16)."""
+    w, h = 960, 404
+    im = Image.new('RGB', (w, h), (12, 18, 28))
+    if sunvis_img is not None:
+        bg = sunvis_img.resize((w, h), Image.Resampling.BILINEAR).convert('L')
+        arr = np.asarray(bg, dtype=np.float32) / 255.0
+        gx = np.abs(np.diff(arr, axis=1, prepend=arr[:, :1]))
+        gy = np.abs(np.diff(arr, axis=0, prepend=arr[:1, :]))
+        edge = np.clip((gx + gy) * 6.0, 0.0, 1.0)
+        base = np.dstack([arr * 0.25 + edge * 0.9, arr * 0.28 + edge * 0.55, arr * 0.35 + edge * 0.15])
+        im = Image.fromarray(np.uint8(np.clip(base, 0, 1) * 255))
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([16, 16, w - 16, 118], fill=(10, 18, 28), outline=(58, 92, 128), width=2)
+    f_t = _font(22, bold=True)
+    f_b = _font(17)
+    cw, ch_ = perf.get('csm_w', 2048), perf.get('csm_h', 2048)
+    cas = perf.get('csm_cascades', 3)
+    sd = perf.get('shadow_draws', 0)
+    mb = round((cw * ch_ * 2 * max(cas, 1)) / (1024.0 * 1024.0), 1)
+    dr.text((32, 28), f'CSM 阴影图集规格: {cw}x{ch_} x {cas} 级联 (D16) ≈ {mb} MB', fill=(250, 204, 21), font=f_t)
+    dr.text((32, 68), f'Shadow Pass Draws: {sd}  ·  背景叠加: SunVis 接触半影导数 (避免直拷 D16 触发 D12 崩溃)', fill=(180, 210, 240), font=f_b)
+    return im
+
+
+def _render_rt_ledger(perf, full_w, full_h):
+    """Render T4 RT VRAM & Resolution Ledger visual card from perf.json."""
+    w, h = 960, 480
+    im = Image.new('RGB', (w, h), (11, 16, 24))
+    dr = ImageDraw.Draw(im)
+    f_h = _font(22, bold=True)
+    f_m = _font(15, bold=True)
+    f_s = _font(13)
+
+    ow, oh = perf.get('out_w', 0) or 3440, perf.get('out_h', 0) or 1440
+    iw, ih = perf.get('full_w', 0) or full_w or 0, perf.get('full_h', 0) or full_h or 0
+    up = perf.get('upscale_pct', round(100.0 * iw / ow, 1) if (ow and iw) else 0.0)
+    rt_mb = perf.get('rt_vram_mb', 0.0)
+    rt_cnt = perf.get('rt_count', 0)
+    p3d_mb = perf.get('probe_3d_vram_mb', 0.0)
+    p3d_cnt = perf.get('probe_3d_count', 0)
+    draws = perf.get('draws', 0) + perf.get('draws_indexed', 0) + perf.get('indirect', 0)
+    disp = perf.get('dispatches', 0)
+    fms = perf.get('frame_ms', 0.0)
+
+    dr.text((20, 14), 'T4  RT 显存与分辨率账本', fill=(52, 211, 153), font=f_h)
+    dr.text((20, 48), f'内部分辨率 {iw}x{ih}  ->  输出 {ow}x{oh} ({up:.1f}%)   |   Frame: {fms:.1f}ms   |   Draw/Ind: {draws}  Dispatch: {disp}', fill=(220, 232, 248), font=f_m)
+    dr.text((20, 74), f'屏幕级/UAV RT: {rt_cnt} 张 · {rt_mb:.1f} MB    |    3D Probe/体积纹理: {p3d_cnt} 张 · {p3d_mb:.1f} MB', fill=(251, 191, 36), font=f_m)
+    dr.line([20, 102, w - 20, 102], fill=(42, 62, 86), width=2)
+
+    rts = perf.get('rt_top') or []
+    max_mb = max([float(x.get('mb', 1.0)) for x in rts] + [1.0])
+    y = 116
+    for idx, r in enumerate(rts[:9]):
+        mb = float(r.get('mb', 0.0))
+        bw = int((w - 380) * (mb / max_mb))
+        tag = 'D' if r.get('depth') else 'C'
+        lbl = f"{r.get('w',0):4d}x{r.get('h',0):<4d} a{r.get('arr',1)} s{r.get('samples',1)} f{r.get('fmt',0):<2d} [{tag}]"
+        dr.text((20, y), lbl, fill=(195, 210, 228), font=f_s)
+        col = (249, 115, 22) if r.get('samples', 1) > 1 else ((96, 165, 250) if r.get('depth') else (52, 211, 153))
+        dr.rectangle([280, y + 2, 280 + max(4, bw), y + 18], fill=col)
+        dr.text((290 + max(4, bw), y), f'{mb:.1f} MB', fill=(235, 242, 250), font=f_s)
+        y += 28
+
+    vols = perf.get('vol_3d_top') or []
+    if vols:
+        y = max(y + 8, 382)
+        dr.line([20, y - 4, w - 20, y - 4], fill=(42, 62, 86), width=1)
+        summary = '  |  '.join(f"{v.get('w',0)}x{v.get('h',0)}x{v.get('d',1)} ({v.get('mb',0):.1f}MB)" for v in vols[:4])
+        dr.text((20, y + 4), f'3D Probe/体积: {summary}', fill=(147, 197, 253), font=f_s)
+    elif not rts:
+        dr.text((20, 140), '暂无 rt_top 明细（待运行时 perf.json 写入）', fill=(148, 163, 184), font=f_m)
+    return im
+
+
+def _save_png(im, out_base, fn):
+    tmp = out_base / (fn + '.tmp')
+    im.save(tmp, format='PNG', compress_level=1)
+    tmp.replace(out_base / fn)
+
+
+def _decode_slot(ent, cap_dir, z_ctx=None):
+    """Decode a manifest slot entry -> dict of {subkey: PIL.Image}, stats, extra."""
     w, h, fmt = int(ent['w']), int(ent['h']), int(ent['fmt'])
     pitch = int(ent.get('pitch', 0))
     layers_dumped = int(ent.get('layers_dumped', 1))
     role = ent.get('role', 'UNKNOWN')
     bpp = BPP.get(fmt)
     if bpp is None:
-        return {}, {}
-    base_dir = Path(cap_dir) if cap_dir is not None else CAP
-    p = base_dir / ent['file']
+        return {}, {}, {}
+    p = Path(cap_dir) / ent['file']
     if not p.is_file():
-        return {}, {}
+        return {}, {}, {}
     raw = p.read_bytes()
     layer_rows = _rows_layers(raw, w, h, bpp, pitch, layers=layers_dumped)
     if layer_rows is None:
-        return {}, {}
+        return {}, {}, {}
     rows = layer_rows[0]
 
     out = {}
     stats = {'layers_dumped': layers_dumped}
+    extra = {}
 
     if role == 'FLOATZ_1920' and fmt == 54:
-        im, st = _decode_floatz_linear(rows, w, h)
+        im, st, z_m, z_valid = _decode_floatz_linear(rows, w, h)
         if im is not None:
             out['main'] = im
-        return out, st
+            extra['z_m'] = z_m
+            extra['z_valid'] = z_valid
+        return out, st, extra
+
+    if role == 'VIS_ID_X4' and fmt == 42:
+        vis_u32 = _view_2d(rows, '<u4', h, w)
+        imgs, st = compute_vis_metrics(vis_u32, *(z_ctx if z_ctx else (None, None)))
+        return imgs, st, {}
+
+    if role == 'VRS_RATE' and fmt == 62:
+        codes = _view_2d(rows, np.uint8, h, w) & 7
+        samples = vrs_code_to_samples(codes)
+        rgb = PERF_PALETTES['vrs_samples'][np.clip(samples, 0, 4)]
+        out['main'] = Image.fromarray(rgb)
+        coarse_pct = float((samples < 4).mean() * 100.0)
+        stats.update({
+            'vrs_coarse_pct': round(coarse_pct, 2),
+            'dist': {f'{k}x': round(float((samples == k).mean() * 100.0), 1) for k in (1, 2, 3, 4)},
+        })
+        return out, stats, {}
+
+    if role == 'VBR_QUEUE_ARR3' and fmt == 62:
+        if layers_dumped >= 3:
+            arr3 = np.stack([_view_2d(layer_rows[i], np.uint8, h, w) for i in range(3)], axis=0)
+        else:
+            arr3 = _view_2d(rows, np.uint8, h, w).reshape(1, h, w)
+        active = (arr3 > 0).sum(axis=0).astype('f') / float(arr3.shape[0])
+        nz_pct = float((active > 0).mean() * 100.0)
+        # Mix active slice occupancy with normalized byte intensity so structure is visible
+        inten = arr3.astype('f').mean(axis=0) / 255.0
+        heat = np.clip(0.55 * active + 0.45 * inten, 0.0, 1.0)
+        rgb = _thermal_rgb(heat)
+        out['main'] = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
+        stats.update({
+            'nz_pct': round(nz_pct, 2),
+            'slice_nz': [round(float((arr3[i] > 0).mean() * 100.0), 1) for i in range(arr3.shape[0])],
+        })
+        return out, stats, {}
+
+    if role == 'VELOCITY_1920' and fmt == 34:
+        # Verified on COD_RDC_cod_frame5081.rdc: units are directly screen pixels!
+        vel = _view_2d(rows, '<f2', h, w, 2)
+        if w >= 1600 and h >= 800:
+            vel = vel[0::2, 0::2]
+        vel = vel.astype('f')
+        fin = np.isfinite(vel).all(axis=-1)
+        vx = np.where(fin, vel[..., 0], 0.0)
+        vy = np.where(fin, vel[..., 1], 0.0)
+        mag = np.sqrt(vx * vx + vy * vy)
+        ang = (np.arctan2(vy, vx) / (2.0 * math.pi)) + 0.5
+        val = np.clip(mag / 8.0, 0.0, 1.0)
+        rgb = _hsv_to_rgb(ang, np.full_like(ang, 0.90), val)
+        # Highlight static / zero-MV pixels subtly in dark navy
+        zero_mask = (mag < 0.05) & fin
+        rgb[zero_mask] = [0.06, 0.09, 0.16]
+        out['main'] = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
+        mv = mag[fin]
+        p50, p99 = (float(np.percentile(mv, 50)), float(np.percentile(mv, 99))) if mv.size else (0.0, 0.0)
+        stats.update({
+            'finite_pct': round(float(fin.mean() * 100.0), 2),
+            'zero_mv_pct': round(float(zero_mask.mean() * 100.0), 2),
+            'vel_p50_px': round(p50, 3),
+            'vel_p99_px': round(p99, 3),
+            'unit': 'px',
+        })
+        return out, stats, {}
+
+    if role == 'FOG_QUARTER' and fmt == 26:
+        a = _decode_r11g11b10(rows, w, h)
+        a = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+        nz = float((a.max(axis=2) > 1e-5).mean() * 100.0)
+        rgb = _hdr(a)
+        # Nearest-neighbor upscale to intentionally expose 1/4-res raymarching blocks
+        im_q = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
+        out['main'] = im_q.resize((w * 2, h * 2), Image.Resampling.NEAREST)
+        stats.update({'nz_pct': round(nz, 2), 'src_w': w, 'src_h': h})
+        return out, stats, {}
+
+    if role == 'SHADOW_CSM' and fmt in (55, 56):
+        n_sl = min(3, layers_dumped)
+        panels = []
+        nz_list = []
+        for i in range(n_sl):
+            d16_u = _view_2d(layer_rows[i], '<u2', h, w)
+            nz_list.append(round(float((d16_u > 0).mean() * 100.0), 1))
+            d16_u8 = (d16_u >> 8).astype(np.uint8)
+            im_c = Image.fromarray(d16_u8, mode='L').resize((320, 320), Image.Resampling.BILINEAR).convert('RGB')
+            dr = ImageDraw.Draw(im_c)
+            dr.rectangle([0, 0, 150, 22], fill=(0, 0, 0))
+            dr.text((6, 4), f'CSM C{i} ({nz_list[-1]}%)', fill=(250, 204, 21))
+            panels.append(im_c)
+        atlas = Image.new('RGB', (320 * len(panels), 320), (10, 12, 16))
+        for i, pm in enumerate(panels):
+            atlas.paste(pm, (i * 320, 0))
+        out['main'] = atlas
+        stats.update({'cascades': n_sl, 'non_clear_pct': nz_list})
+        return out, stats, {}
 
     if role == 'GEOM_NORMAL_X4' and fmt == 57:
-        v = np.frombuffer(rows.tobytes(), dtype='<u2').reshape(h, w)
+        v = _view_2d(rows, '<u2', h, w)
         nz = float((v != 0).mean() * 100.0)
         stats['nz_pct'] = round(nz, 2)
         if nz < 0.05:
-            return {}, stats
-        rgb = _oct16(v)
-        out['main'] = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
-        return out, stats
+            return {}, stats, {}
+        out['main'] = Image.fromarray(np.uint8(np.clip(_oct16(v), 0, 1) * 255))
+        return out, stats, {}
 
     if role == 'GTAO_BENT_ARR4' and fmt == 42:
-        # 7653 / 15187 cs_gtao: 4-slice 2x2 interleaved, hi16 = octahedral Bent Normal, lo8 = GTAO
-        if layers_dumped == 4:
-            arr4 = np.stack([np.frombuffer(layer_rows[i].tobytes(), dtype='<u4').reshape(h, w) for i in range(4)], axis=0)
+        if layers_dumped == 4 and (w * 2) >= 1600:
+            # _deinterleave_2x2(arr4)[0::2, 0::2] is identically arr4[0]; skip 3 discarded slices
+            v = _view_2d(layer_rows[0], '<u4', h, w)
+            stats['decoded_w'] = w * 2
+            stats['decoded_h'] = h * 2
+        elif layers_dumped == 4:
+            arr4 = np.stack([_view_2d(layer_rows[i], '<u4', h, w) for i in range(4)], axis=0)
             v = _deinterleave_2x2(arr4)
+            stats['decoded_w'] = int(v.shape[1])
+            stats['decoded_h'] = int(v.shape[0])
         else:
-            v = np.frombuffer(rows.tobytes(), dtype='<u4').reshape(h, w)
+            v = _view_2d(rows, '<u4', h, w)
+            stats['decoded_w'] = int(v.shape[1])
+            stats['decoded_h'] = int(v.shape[0])
         nz = float((v != 0).mean() * 100.0)
         stats['nz_pct'] = round(nz, 2)
-        stats['decoded_w'] = int(v.shape[1])
-        stats['decoded_h'] = int(v.shape[0])
         if nz < 0.05:
-            return {}, stats
+            return {}, stats, {}
         hi16 = (v >> 16) & 0xFFFF
         gtao = (v & 0xFF).astype('f') / 255.0
         bent_rgb = _oct16(hi16)
@@ -224,32 +716,51 @@ def _decode_slot(ent, cap_dir=None):
             bent_rgb = bent_rgb[0::2, 0::2]
             gtao = gtao[0::2, 0::2]
         out['main'] = Image.fromarray(np.uint8(np.clip(bent_rgb, 0, 1) * 255))
-        out['gtao'] = Image.fromarray(np.uint8(np.clip(np.dstack([gtao, gtao, gtao]), 0, 1) * 255))
+        gtao_u8 = np.uint8(np.clip(gtao, 0, 1) * 255)
+        out['gtao'] = Image.fromarray(np.dstack([gtao_u8, gtao_u8, gtao_u8]))
         stats['gtao_mean'] = round(float(gtao.mean()), 4)
-        return out, stats
+        return out, stats, {}
 
     if role == 'SUNVIS_ARR4' and fmt == 26:
-        # EID 16068/16072 cs_sunvis: 4-slice 2x2 interleaved R11G11B10_FLOAT sun visibility
-        if layers_dumped == 4:
+        if layers_dumped == 4 and (w * 2) >= 1600:
+            a = _decode_r11g11b10(layer_rows[0], w, h)
+            stats['decoded_w'] = w * 2
+            stats['decoded_h'] = h * 2
+        elif layers_dumped == 4:
             arr4 = np.stack([_decode_r11g11b10(layer_rows[i], w, h) for i in range(4)], axis=0)
             a = _deinterleave_2x2(arr4)
+            stats['decoded_w'] = int(a.shape[1])
+            stats['decoded_h'] = int(a.shape[0])
         else:
             a = _decode_r11g11b10(rows, w, h)
+            stats['decoded_w'] = int(a.shape[1])
+            stats['decoded_h'] = int(a.shape[0])
         a = np.nan_to_num(a, nan=0.0, posinf=1.0, neginf=0.0)
         nz = float((a.max(axis=2) > 1e-5).mean() * 100.0)
         stats['nz_pct'] = round(nz, 2)
         stats['mean_vis'] = round(float(np.clip(a[..., 0], 0.0, 1.0).mean()), 4)
-        stats['decoded_w'] = int(a.shape[1])
-        stats['decoded_h'] = int(a.shape[0])
         if nz < 0.05:
-            return {}, stats
+            return {}, stats, {}
         vis = np.clip(a[..., 0], 0.0, 1.0)
         if vis.shape[1] >= 1600:
             vis = vis[0::2, 0::2]
-        out['main'] = Image.fromarray(np.uint8(np.dstack([vis, vis, vis]) * 255))
-        return out, stats
+        vis_u8 = np.uint8(vis * 255)
+        out['main'] = Image.fromarray(np.dstack([vis_u8, vis_u8, vis_u8]))
+        return out, stats, {}
 
-    if fmt == 26:  # R11G11B10_FLOAT (MAT_RT0, MAT_RT1, SCENE_X4, SCENE_1920)
+    if role == 'FORWARD_X4' and fmt == 26:
+        a = _decode_r11g11b10(rows, w, h)
+        a = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+        lum = a.max(axis=2)
+        cov_mask = lum > 1e-5
+        cov_pct = float(cov_mask.mean() * 100.0)
+        heat = np.where(cov_mask, np.clip(np.log1p(lum * 3.0) / 2.2, 0.15, 1.0), 0.0)
+        rgb = np.where(cov_mask[..., None], _thermal_rgb(heat), np.array([0.05, 0.07, 0.11]))
+        out['main'] = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
+        stats.update({'trans_cov_pct': round(cov_pct, 2), 'nz_pct': round(cov_pct, 2)})
+        return out, stats, {}
+
+    if fmt == 26:  # MAT_RT0, MAT_RT1, SCENE_X4, SCENE_1920
         a = _decode_r11g11b10(rows, w, h)
         if w >= 1600 and h >= 800:
             a = a[0::2, 0::2]
@@ -258,33 +769,24 @@ def _decode_slot(ent, cap_dir=None):
         stats['nz_pct'] = round(nz, 2)
         stats['mean_lum'] = round(float(a.mean()), 5)
         if nz < 0.05:
-            return {}, stats
+            return {}, stats, {}
         rgb = _hdr(a)
-        out['main'] = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
-        return out, stats
+        im_hdr = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
+        out['main'] = im_hdr
+        if role == 'MAT_RT1':
+            # Build L1 diffuse irradiance envelope at 1/4-res for speed + iso-illuminance bands
+            im_q = im_hdr.resize((max(1, im_hdr.width // 4), max(1, im_hdr.height // 4)),
+                                 Image.Resampling.BILINEAR)
+            blur_im = im_q.filter(ImageFilter.GaussianBlur(radius=3)).resize(
+                im_hdr.size, Image.Resampling.BILINEAR)
+            blur = np.asarray(blur_im, dtype=np.float32) * (1.0 / 255.0)
+            lum = 0.2126 * blur[..., 0] + 0.7152 * blur[..., 1] + 0.0722 * blur[..., 2]
+            iso = (np.abs((lum * 8.0) - np.round(lum * 8.0)) < 0.07).astype(np.float32)
+            env = np.clip(blur * 0.85 + iso[..., None] * np.array([0.11, 0.495, 0.4125], dtype=np.float32), 0.0, 1.0)
+            out['probe_env'] = Image.fromarray(np.uint8(env * 255))
+        return out, stats, {}
 
-    if fmt == 28:  # R8G8B8A8_UNORM (SSS_ALBEDO_ARR4)
-        if layers_dumped == 4:
-            arr4 = np.stack([np.frombuffer(layer_rows[i].tobytes(), dtype=np.uint8).reshape(h, w, 4) for i in range(4)], axis=0)
-            v = _deinterleave_2x2(arr4)
-        else:
-            v = np.frombuffer(rows.tobytes(), dtype=np.uint8).reshape(h, w, 4)
-        nz = float((v[..., :3].max(axis=2) > 0).mean() * 100.0)
-        stats['nz_pct'] = round(nz, 2)
-        if nz < 0.05:
-            return {}, stats
-        lin = (v[..., :3].astype('f') / 255.0) ** 2.0
-        rgb = np.power(np.clip(lin, 0, 1), 1.0 / 2.2)
-        out['main'] = Image.fromarray(np.uint8(np.clip(rgb, 0, 1) * 255))
-        return out, stats
-
-    return {}, {}
-
-
-def _save_png(im, fn):
-    tmp = OUT / (fn + '.tmp')
-    im.save(tmp, format='PNG', compress_level=1)
-    tmp.replace(OUT / fn)
+    return {}, {}, {}
 
 
 def _pick_best(candidates, role, key_fn=None):
@@ -292,7 +794,7 @@ def _pick_best(candidates, role, key_fn=None):
     if not cands:
         return None
     if key_fn is None:
-        key_fn = lambda c: (c.get('stats', {}).get('nz_pct', 0) >= 45.0,
+        key_fn = lambda c: (c.get('stats', {}).get('nz_pct', 0) >= 10.0,
                             c.get('stats', {}).get('mean_lum', 0.0),
                             c.get('stats', {}).get('nz_pct', 0.0),
                             c.get('present', 0))
@@ -300,61 +802,128 @@ def _pick_best(candidates, role, key_fn=None):
     return cands[0]
 
 
-def _build_contact_sheet(decoded_slots):
-    if not decoded_slots:
-        return
-    tiles = []
-    for c in decoded_slots:
-        try:
-            im = Image.open(str(OUT / c['file'])).convert('RGB').resize((320, 181), Image.Resampling.BILINEAR)
-        except Exception:
-            continue
-        dr = ImageDraw.Draw(im)
-        dr.rectangle([0, 0, 320, 22], fill=(0, 0, 0))
-        lbl = f"s{c['slot']:02d} {c['role']} {c['w']}x{c['h']} f{c['format']}"
-        dr.text((4, 4), lbl[:44], fill=(255, 240, 140))
-        tiles.append(im)
-    if not tiles:
-        return
-    cols = min(4, len(tiles))
-    rows = math.ceil(len(tiles) / cols)
-    sheet = Image.new('RGB', (cols * 320, rows * 181), (10, 10, 14))
-    for i, im in enumerate(tiles):
-        sheet.paste(im, ((i % cols) * 320, (i // cols) * 181))
-    tmp = OUT / 'v2_contact.png.tmp'
-    sheet.save(tmp, format='PNG', compress_level=1)
-    tmp.replace(OUT / 'v2_contact.png')
+def _pick_best_sticky(cap_key, candidates, role, key_fn=None, *, reverse=True):
+    """Pick best candidate while sticking to the previously locked res handle if still healthy."""
+    cands = [c for c in candidates if c['role'] == role]
+    if not cands:
+        return None
+    if key_fn is None:
+        key_fn = lambda c: (c.get('stats', {}).get('nz_pct', 0) >= 10.0,
+                            c.get('stats', {}).get('mean_lum', 0.0),
+                            c.get('stats', {}).get('nz_pct', 0.0),
+                            c.get('present', 0))
+    cands.sort(key=key_fn, reverse=reverse)
+    best = cands[0]
+
+    def _health(c):
+        st = c.get('stats') or {}
+        return max(float(st.get('nz_pct', 0.0)), float(st.get('valid_pct', 0.0)),
+                   float(st.get('vrs_coarse_pct', 0.0)), float(st.get('finite_pct', 0.0)),
+                   float(st.get('trans_cov_pct', 0.0)))
+
+    best_health = _health(best)
+    newest_present = max(int(c.get('present', 0)) for c in cands)
+    lock_key = (cap_key, role)
+    locked_res = _ROLE_LOCK.get(lock_key)
+    if locked_res is not None:
+        for c in cands:
+            if c.get('res') == locked_res:
+                c_health = _health(c)
+                # Upgrade away from a low-coverage alias if a substantially healthier primary appears
+                if best.get('res') != locked_res and best_health > c_health + 25.0:
+                    break
+                # Keep locked handle if still active and not stale (<=600 presents behind)
+                if c_health >= 0.5 and (newest_present - int(c.get('present', 0))) <= 600:
+                    return c
+                break
+    _ROLE_LOCK[lock_key] = best.get('res')
+    return best
 
 
-def update_once(max_age=6.0, include_all=False, cap_dir=None, out_dir=None):
+def _smooth_kpis(cap_key, present, raw_dict, alpha=0.25):
+    """Apply temporal EMA smoothing to KPI scalars on advancing live frames.
+
+    First tick for a cap_key (or when present <= prev_present, e.g. offline test
+    re-runs) resets strictly to raw_dict so deterministic regressions stay exact.
+    """
+    prev_entry = _EMA_STATE.get(cap_key)
+    if prev_entry is None or present <= prev_entry['present']:
+        state = {'present': int(present), 'vals': {}}
+        for k in _EMA_FLOAT_KEYS:
+            if k in raw_dict and raw_dict[k] is not None:
+                state['vals'][k] = float(raw_dict[k])
+        for k in _EMA_INT_KEYS:
+            if k in raw_dict and raw_dict[k] is not None:
+                state['vals'][k] = float(raw_dict[k])
+        _EMA_STATE[cap_key] = state
+        return dict(raw_dict)
+
+    out = dict(raw_dict)
+    vals = prev_entry['vals']
+    prev_entry['present'] = int(present)
+    for k in _EMA_FLOAT_KEYS:
+        if k in raw_dict and raw_dict[k] is not None:
+            rv = float(raw_dict[k])
+            if k in vals:
+                sv = alpha * rv + (1.0 - alpha) * vals[k]
+            else:
+                sv = rv
+            vals[k] = sv
+            out[k] = round(sv, 3 if k in ('vel_p50_px', 'vel_p99_px', 'z_p1_m', 'z_p50_m', 'z_p99_m', 'addon_gpu_ms') else 2)
+    for k in _EMA_INT_KEYS:
+        if k in raw_dict and raw_dict[k] is not None:
+            rv = float(raw_dict[k])
+            sv = alpha * rv + (1.0 - alpha) * vals[k] if k in vals else rv
+            vals[k] = sv
+            out[k] = int(round(sv))
+    return out
+
+
+def _dict_digest(obj):
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+
+
+def update_once(max_age=10.0, include_all=False, cap_dir=None, out_dir=None):
     global _TICK
     _TICK += 1
     cap_base = Path(cap_dir) if cap_dir is not None else CAP
     out_base = Path(out_dir) if out_dir is not None else OUT
+    cap_key = str(cap_base.resolve())
     out_base.mkdir(parents=True, exist_ok=True)
     manifest_path = cap_base / 'manifest.json'
+    perf_path = cap_base / 'perf.json'
     state_path = out_base / 'state.json'
+
     if not manifest_path.is_file():
         return False
     now0 = time.time()
     try:
-        m_age = now0 - manifest_path.stat().st_mtime
-        if max_age is not None and m_age > max_age:
+        if max_age is not None and (now0 - manifest_path.stat().st_mtime) > max_age:
             return False
         man = json.loads(manifest_path.read_text(encoding='utf8'))
     except Exception:
         return False
 
+    perf_raw = {}
+    if perf_path.is_file():
+        try:
+            perf_raw = json.loads(perf_path.read_text(encoding='utf8'))
+        except Exception:
+            perf_raw = {}
+
     raw_slots = man.get('slots') or []
+    active_cache_keys = set()
+    z_ctx = None
+    z_ctx_sig = None
     decoded_list = []
     slots_map = {}
 
-    for ent in raw_slots:
+    ordered_slots = sorted(raw_slots, key=lambda e: 0 if e.get('role') == 'FLOATZ_1920' else 1)
+    for ent in ordered_slots:
         role = ent.get('role', 'UNKNOWN')
         if not include_all and role not in CORE_ROLES:
             continue
-        fn_bin = ent.get('file', '')
-        p = cap_base / fn_bin
+        p = cap_base / ent.get('file', '')
         try:
             st_stat = p.stat()
             if max_age is not None and (now0 - st_stat.st_mtime) > max_age:
@@ -363,35 +932,47 @@ def update_once(max_age=6.0, include_all=False, cap_dir=None, out_dir=None):
             continue
 
         s = int(ent['slot'])
-        cache_key = (str(cap_base), s, st_stat.st_mtime_ns)
-        cached = _SLOT_CACHE.get(cache_key)
-        if cached is not None and (out_base / cached['file']).is_file():
-            decoded_list.append(cached)
-            slots_map[str(s)] = cached
-            continue
+        w, h, fmt = int(ent['w']), int(ent['h']), int(ent['fmt'])
+        layers_dumped = int(ent.get('layers_dumped', 1))
+        ck = (cap_key, s)
+        active_cache_keys.add(ck)
+        need_z_sig = z_ctx_sig if role == 'VIS_ID_X4' else None
+        sig = (st_stat.st_mtime_ns, st_stat.st_size, w, h, fmt, layers_dumped, need_z_sig)
+
+        cached = _SLOT_CACHE.get(ck)
+        if cached is not None and cached['sig'] == sig:
+            rec = dict(cached['rec'])
+            rec['present'] = int(ent.get('present', rec['present']))
+            rec['frame'] = int(ent.get('frame', rec['frame']))
+            rec['barrier_hits'] = int(ent.get('barrier_hits', rec['barrier_hits']))
+            rec['barrier_order'] = int(ent.get('barrier_order', rec['barrier_order']))
+            if all((out_base / fn).is_file() for fn in rec['files'].values()):
+                if role == 'FLOATZ_1920' and 'z_m' in cached['extra']:
+                    z_ctx = (cached['extra']['z_m'], cached['extra']['z_valid'])
+                    z_ctx_sig = (s, st_stat.st_mtime_ns)
+                decoded_list.append(rec)
+                slots_map[str(s)] = rec
+                continue
 
         try:
-            imgs, stats = _decode_slot(ent, cap_dir=cap_base)
+            imgs, stats, extra = _decode_slot(ent, cap_base, z_ctx=z_ctx)
         except (PermissionError, OSError):
             continue
         if not imgs:
             continue
-
-        main_fn = f'live_{role.lower()}_s{s:02d}.png'
-        tmp_img = out_base / (main_fn + '.tmp')
-        imgs['main'].save(tmp_img, format='PNG', compress_level=1)
-        tmp_img.replace(out_base / main_fn)
+        if role == 'FLOATZ_1920' and 'z_m' in extra:
+            z_ctx = (extra['z_m'], extra['z_valid'])
+            z_ctx_sig = (s, st_stat.st_mtime_ns)
 
         rec = {
-            'file': main_fn,
             'slot': s,
             'role': role,
             'res': ent.get('res', 0),
-            'format': int(ent['fmt']),
+            'format': fmt,
             'samples': int(ent['samples']),
-            'layers_dumped': int(ent.get('layers_dumped', 1)),
-            'w': int(ent['w']),
-            'h': int(ent['h']),
+            'layers_dumped': layers_dumped,
+            'w': w,
+            'h': h,
             'present': int(ent.get('present', 0)),
             'frame': int(ent.get('frame', 0)),
             'barrier_hits': int(ent.get('barrier_hits', 0)),
@@ -399,121 +980,229 @@ def update_once(max_age=6.0, include_all=False, cap_dir=None, out_dir=None):
             'rtv_sig': ent.get('rtv_sig', ''),
             'mtime': int(st_stat.st_mtime),
             'stats': stats,
+            'files': {},
         }
-        if 'gtao' in imgs:
-            gtao_fn = f'live_gtao_ao_s{s:02d}.png'
-            tmp_g = out_base / (gtao_fn + '.tmp')
-            imgs['gtao'].save(tmp_g, format='PNG', compress_level=1)
-            tmp_g.replace(out_base / gtao_fn)
-            rec['gtao_file'] = gtao_fn
+        for subk, im in imgs.items():
+            fn = f'live_{role.lower()}_{subk}_s{s:02d}.png'
+            _save_png(im, out_base, fn)
+            rec['files'][subk] = fn
+        if 'main' in rec['files']:
+            rec['file'] = rec['files']['main']
 
-        # Prune older cache entries for the same slot
-        for k in [k for k in _SLOT_CACHE if k[0] == str(cap_base) and k[1] == s]:
-            del _SLOT_CACHE[k]
-        _SLOT_CACHE[cache_key] = rec
+        _SLOT_CACHE[ck] = {'sig': sig, 'rec': rec, 'extra': extra}
         decoded_list.append(rec)
         slots_map[str(s)] = rec
+
+    # Evict stale slot cache entries for this cap_dir
+    for k in [k for k in list(_SLOT_CACHE.keys()) if k[0] == cap_key and k not in active_cache_keys]:
+        _SLOT_CACHE.pop(k, None)
 
     if not decoded_list:
         return False
 
-    # Build verified semantic F8 item mapping strictly by hardware role signature (NO index guessing!)
+    # Collect raw KPIs first so EMA smoothing runs cleanly before formatting notes
+    vis = _pick_best_sticky(cap_key, decoded_list, 'VIS_ID_X4',
+                            key_fn=lambda c: (c['stats'].get('valid_pct', 0), c['present']))
+    fz = _pick_best_sticky(cap_key, decoded_list, 'FLOATZ_1920',
+                           key_fn=lambda c: (c['stats'].get('valid_pct', 0) > 1.0, c['present']))
+    vbr = _pick_best_sticky(cap_key, decoded_list, 'VBR_QUEUE_ARR3',
+                            key_fn=lambda c: (c['stats'].get('nz_pct', 0), c['present']))
+    vrs = _pick_best_sticky(cap_key, decoded_list, 'VRS_RATE',
+                            key_fn=lambda c: (c['stats'].get('vrs_coarse_pct', 0), c['present']))
+    fwd = _pick_best_sticky(cap_key, decoded_list, 'FORWARD_X4',
+                            key_fn=lambda c: (c['stats'].get('trans_cov_pct', 0), c['present']))
+    rt1 = _pick_best_sticky(cap_key, decoded_list, 'MAT_RT1')
+    sv = _pick_best_sticky(
+        cap_key, decoded_list, 'SUNVIS_ARR4',
+        key_fn=lambda c: (c.get('barrier_order', 999999) if c.get('barrier_order', 0) > 0 else 999999,
+                          -c.get('present', 0)),
+        reverse=False,
+    )
+    csm = _pick_best_sticky(cap_key, decoded_list, 'SHADOW_CSM')
+    gb = _pick_best_sticky(cap_key, decoded_list, 'GTAO_BENT_ARR4')
+    vel = _pick_best_sticky(cap_key, decoded_list, 'VELOCITY_1920')
+    fog = _pick_best_sticky(cap_key, decoded_list, 'FOG_QUARTER')
+
+    fw = int(man.get('full_w', 0) or perf_raw.get('full_w', 0))
+    fh = int(man.get('full_h', 0) or perf_raw.get('full_h', 0))
+    merged_raw = dict(perf_raw)
+    merged_raw.setdefault('full_w', fw)
+    merged_raw.setdefault('full_h', fh)
+    if vis:
+        st = vis['stats']
+        merged_raw.update({
+            'visible_clusters': st.get('visible_clusters', 0),
+            'avg_px_per_cluster': st.get('avg_px_per_cluster', 0.0),
+            'micro_tri_pct': st.get('micro_tri_pct', 0.0),
+            'msaa_edge_pct': st.get('msaa_edge_pct', 0.0),
+            'proxy_pct': st.get('proxy_pct', 0.0),
+            'proxy_takeover_p10_m': st.get('proxy_takeover_p10_m', 0.0),
+            'center_z_m': st.get('center_z_m', 0.0),
+            'center_cluster_id': st.get('center_cluster_id', -1),
+            'center_px_per_tri': st.get('center_px_per_tri', 0.0),
+        })
+    if fz:
+        st = fz['stats']
+        merged_raw.update({'z_p1_m': st.get('z_p1_m', 0.0), 'z_p50_m': st.get('z_p50_m', 0.0), 'z_p99_m': st.get('z_p99_m', 0.0)})
+    if vrs:
+        merged_raw['vrs_coarse_pct'] = vrs['stats'].get('vrs_coarse_pct', 0.0)
+    if fwd:
+        merged_raw['trans_cov_pct'] = fwd['stats'].get('trans_cov_pct', 0.0)
+    if vel:
+        merged_raw.update({'vel_p50_px': vel['stats'].get('vel_p50_px', 0.0), 'vel_p99_px': vel['stats'].get('vel_p99_px', 0.0)})
+
+    merged_perf = _smooth_kpis(cap_key, int(man.get('present', 0)), merged_raw, alpha=0.25)
+
     items = {}
 
-    # 04 Linear Depth <- FLOATZ_1920 (exact metric Z verified by Bread AI across 1080p & 3440x1440 DLSS)
-    fz = _pick_best(decoded_list, 'FLOATZ_1920',
-                    key_fn=lambda c: (c.get('stats', {}).get('valid_pct', 0) > 1.0,
-                                      c.get('present', 0),
-                                      c.get('stats', {}).get('valid_pct', 0)))
+    def put_item(item_id, rec, file_key, title, note, status='真实捕获'):
+        fn = rec['files'].get(file_key) or rec.get('file')
+        if not fn:
+            return
+        items[str(item_id)] = {
+            'file': fn,
+            'slot': rec['slot'],
+            'role': rec['role'],
+            'format': rec['format'],
+            'samples': rec['samples'],
+            'w': rec['w'],
+            'h': rec['h'],
+            'present': rec['present'],
+            'frame': rec['frame'],
+            'stats': rec['stats'],
+            'title': title,
+            'note': note,
+            'status': status,
+        }
+
+    if vis:
+        put_item(1, vis, 'g1_lod', 'G1 Mesh Cluster LOD',
+                 f"Clusters={merged_perf.get('visible_clusters',0)} · 准星Z={merged_perf.get('center_z_m',0)}m · {merged_perf.get('center_px_per_tri',0)}px/tri")
+        put_item(2, vis, 'g2_proxy', 'G2 远景代理 / 管线池',
+                 f"代理/远景占比={merged_perf.get('proxy_pct',0)}% · p10接管≈{merged_perf.get('proxy_takeover_p10_m',0)}m",
+                 status='真实捕获(管线池)')
+        put_item(3, vis, 'g3_tri', 'G3 三角形密度 (8x8)',
+                 f"红橙微三角占比={merged_perf.get('micro_tri_pct',0)}% (越低越健康)")
+        put_item(7, vis, 'b3_msaa', 'B3 4x MSAA 边缘复杂度',
+                 f"多样本边缘像素占比={merged_perf.get('msaa_edge_pct',0)}%")
+        put_item(15, vis, 't3_cluster', 'T3 Cluster 合批粒度',
+                 f"屏幕唯一 Cluster={merged_perf.get('visible_clusters',0)} · 平均 {merged_perf.get('avg_px_per_cluster',0)}px/Cluster")
+
     if fz:
-        st = fz.get('stats', {})
-        items['4'] = {
-            **fz,
-            'title': '线性深度 · 真实捕获（FloatZ 米制）',
-            'note': f"原生 R16F FloatZ · valid={st.get('valid_pct',0)}% · {st.get('z_p1_m',0)}m~{st.get('z_p99_m',0)}m",
-            'status': '真实捕获',
-        }
+        put_item(4, fz, 'main', 'G4 线性深度 FloatZ',
+                 f"valid={fz['stats'].get('valid_pct',0)}% · {merged_perf.get('z_p1_m',0)}m~{merged_perf.get('z_p99_m',0)}m (p50={merged_perf.get('z_p50_m',0)}m)")
 
-    # 05 Base Color / Diffuse SSS Input <- full-scene opaque MAT_RT1 (D = L_d * sqrt(A); not pure unlit albedo)
-    rt1 = _pick_best(decoded_list, 'MAT_RT1')
+    if vbr:
+        put_item(5, vbr, 'main', 'B1 VBR 着色队列',
+                 f"3切片活跃率={vbr['stats'].get('slice_nz',[])} (IW9 以 VBR+VRS 替代 Shader LOD)")
+
+    if vrs:
+        put_item(6, vrs, 'main', 'B2 Software VRS 着色率',
+                 f"降率(<4x)占比={merged_perf.get('vrs_coarse_pct',0)}% · {vrs['stats'].get('dist',{})}")
+
+    if fwd:
+        td = merged_perf.get('trans_draws', 0)
+        put_item(8, fwd, 'main', 'B4 前向 / 半透明覆盖',
+                 f"覆盖率={merged_perf.get('trans_cov_pct',0)}% · trans_draws={td}")
+
     if rt1:
-        items['5'] = {
-            **rt1,
-            'title': '漫射基底（非纯反照率） · 真实捕获（RT1）',
-            'note': 'IW9 Forward+ RT1=L_d*sqrt(A)（含漫射光照，无独立全屏Albedo）',
-            'status': '真实捕获(复合)',
-        }
+        p3d_c = merged_perf.get('probe_3d_count', 0)
+        p3d_mb = merged_perf.get('probe_3d_vram_mb', 0.0)
+        put_item(9, rt1, 'probe_env' if 'probe_env' in rt1['files'] else 'main',
+                 'L1 漫射辐照度与 3D Probe 网格',
+                 f"MAT_RT1 低通包络+等照度带 · 3D 体积={p3d_c} 张 ({p3d_mb:.1f} MB)",
+                 status='真实捕获(辐照度+规格)')
 
-    # 06A Geometry Normal <- GEOM_NORMAL_X4 (4x MSAA R16_UINT CS-unpacked)
-    gn = _pick_best(decoded_list, 'GEOM_NORMAL_X4')
-    if gn:
-        items['6'] = {
-            **gn,
-            'title': '几何法线 · 真实捕获（八面体解码）',
-            'note': 'Visibility PrePass RT1 · R16_UINT 4x CS解包',
-            'status': '真实捕获',
-        }
+    if sv:
+        put_item(11, sv, 'main', 'L3 太阳阴影可见度 (cs_sunvis)',
+                 f"2x2反交错 · mean_vis={sv['stats'].get('mean_vis',0)}")
 
-    # 06B Bent Normal <- GTAO_BENT_ARR4 hi16 (cs_gtao 2x2 deinterleaved) + 09 GTAO (lo8)
-    gb = _pick_best(decoded_list, 'GTAO_BENT_ARR4')
-    if gb:
-        tag_2x2 = '4层2x2反交错' if gb.get('layers_dumped', 1) == 4 else '单层'
-        items['13'] = {
-            **gb,
-            'title': 'GTAO 弯曲法线（非独立着色法线） · 真实捕获',
-            'note': f'cs_gtao R32_UINT(arr=4,{tag_2x2}) 高16位八面体 Bent Normal',
-            'status': '真实捕获(近似)',
-        }
-        if gb.get('gtao_file'):
-            items['9'] = {
-                **gb,
-                'file': gb['gtao_file'],
-                'title': '环境光遮蔽（GTAO 代理） · 真实捕获',
-                'note': f'cs_gtao R32_UINT(arr=4,{tag_2x2}) 低8位真实可见度',
-                'status': '真实捕获(AO代理)',
-            }
-
-    # 10 Reflection / Specular Split <- full-scene opaque MAT_RT0 (H on SSS; H+D*S on non-SSS)
-    rt0 = _pick_best(decoded_list, 'MAT_RT0')
-    if rt0:
+    if csm:
+        put_item(10, csm, 'main', 'L2 CSM 级联阴影图集 (离线)',
+                 f"3级联非空%={csm['stats'].get('non_clear_pct',[])}")
+    elif sv or perf_raw:
+        card_fn = 'live_l2_csm_card.png'
+        csm_sig = (sv['file'] if sv else '', sv['present'] if sv else 0,
+                   merged_perf.get('csm_w', 2048), merged_perf.get('csm_h', 2048),
+                   merged_perf.get('csm_cascades', 3), merged_perf.get('shadow_draws', 0))
+        csm_ck = (str(out_base.resolve()), card_fn)
+        csm_path = out_base / card_fn
+        if _CARD_CACHE.get(csm_ck) != csm_sig or not csm_path.is_file():
+            sv_im = Image.open(out_base / sv['file']).convert('RGB') if sv else None
+            card = _render_csm_card(sv_im, merged_perf)
+            _save_png(card, out_base, card_fn)
+            _CARD_CACHE[csm_ck] = csm_sig
+            cw_, ch_ = card.size
+        else:
+            cw_, ch_ = 960, 404
         items['10'] = {
-            **rt0,
-            'title': '高光/主光分离（非纯反射） · 真实捕获（RT0）',
-            'note': 'IW9 Forward+ RT0（SSS区为纯高光H，非SSS区含H+D*S）',
-            'status': '真实捕获(复合)',
+            'file': card_fn, 'slot': -1, 'role': 'SHADOW_CSM_CARD', 'format': 55, 'samples': 1,
+            'w': cw_, 'h': ch_, 'present': int(man.get('present', 0)),
+            'frame': int(man.get('frame', 0)), 'stats': {},
+            'title': 'L2 CSM 阴影规格与半影',
+            'note': f"{merged_perf.get('csm_w',2048)}x{merged_perf.get('csm_h',2048)}x{merged_perf.get('csm_cascades',3)} D16 · shadow_draws={merged_perf.get('shadow_draws',0)}",
+            'status': '真实统计+SunVis',
         }
 
-    # 12 Shadow <- SUNVIS_ARR4 (earliest barrier_order before MAT_RT0/RT1 = cs_sunvis, not fog upsample)
-    sv_cands = [c for c in decoded_list if c['role'] == 'SUNVIS_ARR4']
-    if sv_cands:
-        # Prefer the earliest in-frame R11G11B10 arr=4 (cs_sunvis runs before Material Pass; fog runs after)
-        sv_cands.sort(key=lambda c: (c.get('barrier_order', 999999) if c.get('barrier_order', 0) > 0 else 999999,
-                                     -c.get('present', 0)))
-        sv = sv_cands[0]
-        tag_2x2 = '4层2x2反交错' if sv.get('layers_dumped', 1) == 4 else '单层'
-        items['12'] = {
-            **sv,
-            'title': '太阳阴影可见度 · 真实捕获（cs_sunvis）',
-            'note': f"cs_sunvis R11G11B10(arr=4,{tag_2x2}) · mean={sv.get('stats',{}).get('mean_vis',0)}",
-            'status': '真实捕获',
-        }
+    if gb:
+        if 'gtao' in gb['files']:
+            put_item(12, gb, 'gtao', 'L4 环境光遮蔽 GTAO',
+                     f"半分辨率 2x2 反交错 · mean={gb['stats'].get('gtao_mean',0)}")
+        put_item(17, gb, 'main', '06B GTAO 弯曲法线 (参考)',
+                 'cs_gtao 高16位八面体 Bent Normal', status='真实捕获(近似)')
 
-    if (out_base == OUT) and (include_all or (_TICK % 12 == 1)):
-        _build_contact_sheet(decoded_list)
+    if vel:
+        put_item(13, vel, 'main', 'T1 运动矢量 (像素单位)',
+                 f"p50={merged_perf.get('vel_p50_px',0)}px · p99={merged_perf.get('vel_p99_px',0)}px · 静态区={vel['stats'].get('zero_mv_pct',0)}%")
 
-    # Timestamp at completion (so fast F8 freshness check sees exact finish time)
+    if fog:
+        st = fog['stats']
+        put_item(14, fog, 'main', 'T2 体积雾 (1/4 分辨率)',
+                 f"源 {st.get('src_w',0)}x{st.get('src_h',0)} (6.25%像素量) · NEAREST 暴露网格")
+
+    # T4: RT VRAM & Resolution Ledger card (cached by digest)
+    ledger_fn = 'live_t4_rt_ledger.png'
+    ledger_sig = _dict_digest({
+        'fw': fw, 'fh': fh,
+        'ow': merged_perf.get('out_w', 0), 'oh': merged_perf.get('out_h', 0),
+        'up': merged_perf.get('upscale_pct', 0),
+        'fms': round(float(merged_perf.get('frame_ms', 0.0)), 1),
+        'draws': merged_perf.get('draws', 0) + merged_perf.get('draws_indexed', 0) + merged_perf.get('indirect', 0),
+        'disp': merged_perf.get('dispatches', 0),
+        'rt_mb': merged_perf.get('rt_vram_mb', 0), 'rt_cnt': merged_perf.get('rt_count', 0),
+        'p3d_mb': merged_perf.get('probe_3d_vram_mb', 0), 'p3d_cnt': merged_perf.get('probe_3d_count', 0),
+        'rt_top': merged_perf.get('rt_top', []), 'vol_3d_top': merged_perf.get('vol_3d_top', []),
+    })
+    ledger_ck = (str(out_base.resolve()), ledger_fn)
+    ledger_path = out_base / ledger_fn
+    if _CARD_CACHE.get(ledger_ck) != ledger_sig or not ledger_path.is_file():
+        ledger_im = _render_rt_ledger(merged_perf, fw, fh)
+        _save_png(ledger_im, out_base, ledger_fn)
+        _CARD_CACHE[ledger_ck] = ledger_sig
+        lw_, lh_ = ledger_im.size
+    else:
+        lw_, lh_ = 960, 480
+    items['16'] = {
+        'file': ledger_fn, 'slot': -1, 'role': 'RT_LEDGER', 'format': 0, 'samples': 1,
+        'w': lw_, 'h': lh_, 'present': int(man.get('present', 0)),
+        'frame': int(man.get('frame', 0)), 'stats': {},
+        'title': 'T4 RT 显存与分辨率账本',
+        'note': f"{merged_perf.get('rt_count',0)} 张RT · {merged_perf.get('rt_vram_mb',0):.1f}MB · 缩放{merged_perf.get('upscale_pct',0):.1f}%",
+        'status': '真实统计',
+    }
+
     done_ts = time.time()
     state = {
-        'source': 'RESHADE_LIVE_V3',
+        'source': 'RESHADE_LIVE_V4_PERF',
         'updated': done_ts,
         'manifest_mtime': manifest_path.stat().st_mtime if manifest_path.is_file() else done_ts,
         'addon_present': int(man.get('present', 0)),
         'addon_frame': int(man.get('frame', 0)),
-        'full_w': int(man.get('full_w', 0)),
-        'full_h': int(man.get('full_h', 0)),
+        'full_w': fw,
+        'full_h': fh,
         'active_slots': [c['slot'] for c in decoded_list],
         'roles': sorted({c['role'] for c in decoded_list}),
-        'slots': slots_map,
+        'perf': merged_perf,
         'items': items,
     }
     tmp = state_path.with_suffix('.tmp')
@@ -523,13 +1212,18 @@ def update_once(max_age=6.0, include_all=False, cap_dir=None, out_dir=None):
 
 
 def main():
+    import process_singleton
+    tok = process_singleton.claim_singleton('worker', 'live_buffers_worker.py')
     OUT.mkdir(parents=True, exist_ok=True)
     while True:
+        if not process_singleton.still_singleton('worker', tok):
+            print('worker superseded by newer instance; exiting', flush=True)
+            break
         try:
             update_once()
         except Exception as exc:
             print('worker error:', exc, flush=True)
-        time.sleep(0.25)
+        time.sleep(0.60)
 
 
 if __name__ == '__main__':
