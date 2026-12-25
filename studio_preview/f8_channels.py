@@ -61,31 +61,31 @@ GROUP_NAMES = ('几何', '材质', '光照')
 
 ITEMS = {
     1: dict(num='01', name='Mesh LOD', english='Mesh LOD', units='LOD',
-            title='Mesh LOD', note='实时推导代理 · 非引擎 LOD'),
+            title='Mesh LOD', note='IW9 运行时无独立 Mesh LOD 缓冲'),
     2: dict(num='02', name='HLOD 代理', english='HLOD Proxy', units='Proxy',
-            title='HLOD 代理', note='实时推导代理 · 非引擎 HLOD'),
+            title='HLOD 代理', note='IW9 运行时无独立 HLOD 缓冲'),
     3: dict(num='03', name='植被 LOD', english='Vegetation LOD', units='LOD',
-            title='植被 LOD', note='实时推导代理 · 非引擎植被层级'),
+            title='植被 LOD', note='IW9 运行时无独立植被 LOD 缓冲'),
     4: dict(num='04', name='线性深度', english='Linear Depth', units='m',
             title='线性深度', note='等待引擎原生 FloatZ 米制深度输入'),
     5: dict(num='05', name='基础色', english='Base Color', units='RGB',
-            title='基础色', note='实时推导 · 非引擎 BaseColor'),
+            title='基础色', note='等待 IW9 Forward+ RT1 漫射基底输入'),
     6: dict(num='06A', name='几何法线', english='Geometry Normal', units='XYZ',
-            title='几何法线', note='实时推导 · 非引擎几何法线'),
+            title='几何法线', note='等待 Visibility PrePass RT1 几何法线输入'),
     7: dict(num='07', name='粗糙度', english='Roughness', units='0–1',
             title='粗糙度', note='IW9 Forward+ 管线无独立粗糙度 G-Buffer'),
     8: dict(num='08', name='着色模型', english='Shading Model', units='ID',
-            title='着色模型', note='实时推导 · 非引擎 ShadingModel'),
-    9: dict(num='09', name='间接漫反射', english='Indirect Diffuse', units='GI',
-            title='间接漫反射', note='实时推导 · 非引擎 Indirect Diffuse'),
+            title='着色模型', note='IW9 运行时无独立全屏 ShadingModel ID 缓冲'),
+    9: dict(num='09', name='间接漫反射', english='Indirect Diffuse', units='AO/GI',
+            title='间接漫反射', note='等待 cs_gtao 真实环境光遮蔽代理输入'),
     10: dict(num='10', name='反射贡献', english='Reflection', units='RGB',
-             title='反射贡献', note='实时推导 · 非引擎 Reflection'),
+             title='反射贡献', note='等待 IW9 Forward+ RT0 高光/主光分离输入'),
     11: dict(num='11', name='GI 探针', english='GI Probe', units='Probe',
-             title='GI 探针', note='实时推导 · 非引擎 GI Probe'),
-    12: dict(num='12', name='阴影', english='Shadow', units='Mask',
-             title='阴影', note='实时推导 · 非引擎 Shadow'),
+             title='GI 探针', note='IW9 运行时无独立全屏 GI 探针缓冲'),
+    12: dict(num='12', name='阴影', english='Shadow', units='Vis',
+             title='阴影', note='等待 cs_sunvis 2x2 全分辨率太阳阴影输入'),
     13: dict(num='06B', name='着色法线', english='Shading Normal', units='XYZ',
-             title='着色法线', note='实时推导 · 非引擎着色法线'),
+             title='着色法线', note='等待 cs_gtao 2x2 弯曲法线输入'),
 }
 
 # F8 item -> current 24-channel live derived view.
@@ -142,8 +142,10 @@ def load(item_id, frame=None, pixels=None, fresh=True):
     if real is not None:
         img, status, note = real
         return img, status, note, None
-    # Strict honesty for core engine-only buffers: never fabricate depth or roughness
-    if item_id in (4, 7):
+    # Strict honesty (Bread AI verified on COD_RDC_cod_frame5081.rdc):
+    # Channels with no standalone IW9 runtime buffer (1,2,3,7,8,11) and engine-only
+    # depth/shadow (4,12) never fabricate fake derived approximations unless explicitly opted in.
+    if item_id in (1, 2, 3, 4, 7, 8, 11, 12) and not os.environ.get('COD_F8_ALLOW_DERIVED'):
         return None, '未输出', info['note'], None
     ch = LIVE_MAP.get(item_id)
     if ch is None:

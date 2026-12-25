@@ -53,10 +53,40 @@ using PFN_D3DCompile = HRESULT(WINAPI *)(
     ID3DBlobMinimal **ppCode, ID3DBlobMinimal **ppErrorMsgs);
 
 static FILE *g_log = nullptr;
-static const char *kOutDir = "C:\\Users\\tinecma\\Desktop\\cod_live_capture";
+static char g_outDir[MAX_PATH] = {};
 static uint32_t g_frame = 0;
 static uint32_t g_present = 0;
+static uint32_t g_fullW = 0;
+static uint32_t g_fullH = 0;
+static uint32_t g_barrierOrder = 0;
 static constexpr uint32_t kCaptureInterval = 15; // ~4 fps at 60Hz
+
+static void init_out_dir()
+{
+    DWORD n = GetEnvironmentVariableA("COD_LIVE_CAPTURE_DIR", g_outDir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+        return;
+    char home[MAX_PATH] = {};
+    DWORD hn = GetEnvironmentVariableA("USERPROFILE", home, MAX_PATH);
+    if (hn > 0 && hn + 32 < MAX_PATH)
+        sprintf_s(g_outDir, "%s\\Desktop\\cod_live_capture", home);
+    else
+        strcpy_s(g_outDir, "C:\\Users\\Public\\cod_live_capture");
+}
+
+static bool is_full_res(uint32_t w, uint32_t h)
+{
+    if (g_fullW > 0 && g_fullH > 0)
+        return w == g_fullW && h == g_fullH;
+    return w >= 960 && w <= 4096 && h >= 540 && h <= 2304 && w > h;
+}
+
+static bool is_half_res(uint32_t w, uint32_t h)
+{
+    if (g_fullW > 0 && g_fullH > 0)
+        return w == (g_fullW / 2) && h == (g_fullH / 2);
+    return w >= 480 && w <= 2048 && h >= 270 && h <= 1152 && w > h;
+}
 
 static void logf(const char *fmt, ...)
 {
@@ -75,19 +105,21 @@ static void logf(const char *fmt, ...)
 enum class Role : uint32_t
 {
     Unknown = 0,
-    FloatZ1920,     // 1920x1088 R16_FLOAT x1 mip>=10 (Native Linear FloatZ)
-    GeomNormalX4,   // 960x544 R16_UINT x4 (Visibility PrePass Geometry Normal)
-    GtaoBentArr4,   // 960x544 R32_UINT x1 arr=4 (cs_gtao Bent Normal hi16 + GTAO lo8)
-    MatRt0,         // 960x544 R11G11B10 x4 MRT0 (Direct/Specular Lighting Split)
-    MatRt1,         // 960x544 R11G11B10 x4 MRT1 (Diffuse/SSS Irradiance Split)
-    SceneX4,        // 960x544 R11G11B10 x4 single RT (SceneColor / Combine)
-    ColorX4,        // 960x544 R11G11B10 x4 unclassified until RTV bind
-    SssAlbedoArr4,  // 960x544 R8G8B8A8_UNORM x1 arr=4 (SSS sqrt(albedo))
-    SssProfileArr4, // 960x544 R8G8_UNORM x1 arr=4 (SSS radius/profile)
-    ShadowSpotArr8, // 1920x1088 R8_UNORM x1 arr=8 (SpotVis Shadow)
-    Scene1920,      // 1920x1088 R11G11B10 x1 (VRS Resolved 1080p SceneColor)
-    DepthPacked960, // 960x544 R32_FLOAT x1 (Packed depth/vel)
-    Velocity1920,   // 1920x1088 R16G16_FLOAT x1 (Full-res resolved velocity)
+    FloatZ1920,     // Full-res (e.g. 1920x1088 / 2288x960) R16_FLOAT x1 mip>=10 (Native Linear FloatZ)
+    GeomNormalX4,   // Half-res R16_UINT x4 (Visibility PrePass Geometry Normal)
+    GtaoBentArr4,   // Half-res R32_UINT x1 arr=4 (cs_gtao 2x2 interleaved Bent Normal hi16 + GTAO lo8)
+    SunVisArr4,     // Half-res R11G11B10 x1 arr=4 (cs_sunvis / fog 2x2 interleaved)
+    NormalPyr,      // Half-res R8G8_SNORM x1 mip>=4 (cs_diffuse_downsample_interior_init normal pyramid)
+    MatRt0,         // Half-res R11G11B10 x4 MRT0 (Direct/Specular Lighting Split)
+    MatRt1,         // Half-res R11G11B10 x4 MRT1 (Diffuse/SSS Irradiance Split)
+    SceneX4,        // Half-res R11G11B10 x4 single RT (SceneColor / Combine)
+    ColorX4,        // Half-res R11G11B10 x4 unclassified until RTV bind
+    SssAlbedoArr4,  // Half-res R8G8B8A8_UNORM x1 arr=4 (2x2 interleaved SSS sqrt(albedo))
+    SssProfileArr4, // Half-res R8G8_UNORM x1 arr=4 (2x2 interleaved SSS radius/profile)
+    ShadowSpotArr8, // Full-res R8_UNORM x1 arr=8 (SpotVis Shadow)
+    Scene1920,      // Full-res R11G11B10 x1 (VRS Resolved SceneColor)
+    DepthPacked960, // Half-res R32_FLOAT x1 (Packed depth/vel)
+    Velocity1920,   // Full-res R16G16_FLOAT x1 (Full-res resolved velocity)
 };
 
 static const char *role_name(Role r)
@@ -97,6 +129,8 @@ static const char *role_name(Role r)
     case Role::FloatZ1920: return "FLOATZ_1920";
     case Role::GeomNormalX4: return "GEOM_NORMAL_X4";
     case Role::GtaoBentArr4: return "GTAO_BENT_ARR4";
+    case Role::SunVisArr4: return "SUNVIS_ARR4";
+    case Role::NormalPyr: return "NORMAL_PYR";
     case Role::MatRt0: return "MAT_RT0";
     case Role::MatRt1: return "MAT_RT1";
     case Role::SceneX4: return "SCENE_X4";
@@ -133,7 +167,8 @@ struct Capture
     reshade::api::resource_view msaaSrv = { 0 };  // SRV for Texture2DMS<uint>
     reshade::api::resource resolveTex = { 0 };    // 1x default heap (resolve dest or CS UAV)
     reshade::api::resource_view uavView = { 0 };  // UAV for CS unpack
-    reshade::api::resource readback = { 0 };      // 1x readback heap (subresource 0)
+    uint32_t dumpLayers = 1;                      // 1 for normal 2D, 4 for 2x2 interleaved arr=4
+    reshade::api::resource readback[4] = {};      // 1x readback heap per dumped slice
 
     bool ready = false;
     bool failed = false;
@@ -148,6 +183,7 @@ struct Capture
     uint32_t dumpPresent = 0;
     uint64_t dumpEpochMs = 0;
     uint32_t barrierHits = 0;
+    uint32_t lastBarrierOrder = 0;
     std::string dumpFile;
     std::string rtvSig;
 };
@@ -205,7 +241,9 @@ static bool init_unpack_cs(reshade::api::device *dev)
         "[numthreads(8, 8, 1)]\n"
         "void main(uint3 id : SV_DispatchThreadID)\n"
         "{\n"
-        "    if (id.x < 960 && id.y < 544)\n"
+        "    uint w, h, s;\n"
+        "    src.GetDimensions(w, h, s);\n"
+        "    if (id.x < w && id.y < h)\n"
         "        dst[id.xy] = src.Load(int2(id.xy), 0);\n"
         "}\n";
 
@@ -288,36 +326,43 @@ static Role classify_resource(const reshade::api::resource_desc &d, bool &inFram
     const uint16_t mip = d.texture.levels;
     const uint16_t arr = d.texture.depth_or_layers;
 
-    if (w == 1920 && h == 1088)
+    // 1. Primary FloatZ linear depth pyramid anchor (e.g. 1920x1088 mip=11 or 2288x960 mip=12)
+    if (f == reshade::api::format::r16_float && s == 1 && mip >= 10 && arr == 1 &&
+        w >= 960 && w <= 4096 && h >= 540 && h <= 2304 && w > h)
     {
-        // Primary FloatZ linear depth pyramid (sameEnd=True; copy at end-of-frame to avoid subresource barrier issues)
-        if (f == reshade::api::format::r16_float && s == 1 && mip >= 10 && arr == 1)
+        if (g_fullW != w || g_fullH != h)
         {
-            inFrameBarrier = false;
-            return Role::FloatZ1920;
+            g_fullW = w;
+            g_fullH = h;
+            logf("anchor full-res FloatZ = %ux%u (half=%ux%u)", g_fullW, g_fullH, g_fullW / 2, g_fullH / 2);
         }
-        // 1080p SpotVis shadow mask (arr=8)
+        inFrameBarrier = false;
+        return Role::FloatZ1920;
+    }
+
+    if (is_full_res(w, h))
+    {
+        // Full-res SpotVis shadow mask (arr=8)
         if (f == reshade::api::format::r8_unorm && s == 1 && mip == 1 && arr == 8)
         {
             inFrameBarrier = true;
             return Role::ShadowSpotArr8;
         }
-        // 1080p VRS resolved SceneColor
+        // Full-res VRS resolved SceneColor
         if (f == reshade::api::format::r11g11b10_float && s == 1 && mip == 1 && arr == 1)
         {
             inFrameBarrier = true;
             return Role::Scene1920;
         }
-        // 1080p resolved velocity
+        // Full-res resolved velocity
         if (f == reshade::api::format::r16g16_float && s == 1 && mip == 1 && arr == 1)
         {
             inFrameBarrier = true;
             return Role::Velocity1920;
         }
-        return Role::Unknown;
     }
 
-    if (w == 960 && h == 544)
+    if (is_half_res(w, h))
     {
         // Visibility PrePass Geometry Normal (4x MSAA R16_UINT -> CS unpack sample 0)
         if (f == reshade::api::format::r16_uint && s == 4 && mip == 1 && arr == 1)
@@ -326,11 +371,23 @@ static Role classify_resource(const reshade::api::resource_desc &d, bool &inFram
             needCsUnpack = true;
             return Role::GeomNormalX4;
         }
-        // cs_gtao Bent Normal (hi16) + GTAO (lo8), 1-sample array=4
+        // cs_gtao Bent Normal (hi16) + GTAO (lo8), 1-sample 2x2 interleaved array=4
         if (f == reshade::api::format::r32_uint && s == 1 && mip == 1 && arr == 4)
         {
             inFrameBarrier = true;
             return Role::GtaoBentArr4;
+        }
+        // cs_sunvis / fog 2x2 interleaved array=4 (R11G11B10_FLOAT)
+        if (f == reshade::api::format::r11g11b10_float && s == 1 && mip == 1 && arr == 4)
+        {
+            inFrameBarrier = true;
+            return Role::SunVisArr4;
+        }
+        // Normal pyramid (cs_diffuse_downsample_interior_init)
+        if (f == reshade::api::format::r8g8_snorm && s == 1 && mip >= 4 && arr == 1)
+        {
+            inFrameBarrier = true;
+            return Role::NormalPyr;
         }
         // 4x MSAA R11G11B10 targets (MAT_RT0, MAT_RT1, SCENE_X4)
         if (f == reshade::api::format::r11g11b10_float && s == 4 && mip == 1 && arr == 1)
@@ -338,19 +395,19 @@ static Role classify_resource(const reshade::api::resource_desc &d, bool &inFram
             inFrameBarrier = true;
             return Role::ColorX4;
         }
-        // SSS Albedo (sqrt(albedo) + mask), 1-sample array=4
+        // SSS Albedo (sqrt(albedo) + mask), 1-sample 2x2 interleaved array=4
         if (f == reshade::api::format::r8g8b8a8_unorm && s == 1 && mip == 1 && arr == 4)
         {
             inFrameBarrier = true;
             return Role::SssAlbedoArr4;
         }
-        // SSS Profile / radius, 1-sample array=4
+        // SSS Profile / radius, 1-sample 2x2 interleaved array=4
         if (f == reshade::api::format::r8g8_unorm && s == 1 && mip == 1 && arr == 4)
         {
             inFrameBarrier = true;
             return Role::SssProfileArr4;
         }
-        // Packed depth/vel 960x544 R32_FLOAT (end-of-frame persistent backup)
+        // Packed depth/vel R32_FLOAT (end-of-frame persistent backup)
         if (f == reshade::api::format::r32_float && s == 1 && mip == 1 && arr == 1)
         {
             inFrameBarrier = false;
@@ -367,7 +424,10 @@ static void destroy_capture_gpu(reshade::api::device *dev, Capture &c)
     if (c.uavView.handle) { dev->destroy_resource_view(c.uavView); c.uavView = { 0 }; }
     if (c.msaaCopy.handle) { dev->destroy_resource(c.msaaCopy); c.msaaCopy = { 0 }; }
     if (c.resolveTex.handle) { dev->destroy_resource(c.resolveTex); c.resolveTex = { 0 }; }
-    if (c.readback.handle) { dev->destroy_resource(c.readback); c.readback = { 0 }; }
+    for (int i = 0; i < 4; ++i)
+    {
+        if (c.readback[i].handle) { dev->destroy_resource(c.readback[i]); c.readback[i] = { 0 }; }
+    }
     c.ready = false;
 }
 
@@ -396,18 +456,23 @@ static Capture *ensure_capture(reshade::api::device *dev, reshade::api::resource
     c.inFrameBarrier = inFrame;
     c.msaa = desc.texture.samples > 1;
     c.needCsUnpack = needCs;
+    c.dumpLayers = (!c.msaa && desc.texture.depth_or_layers == 4) ? 4 : 1;
     c.slot = g_nextSlot++;
 
-    // Readback texture: single-sample, single-mip, single-layer
+    // Readback textures: 1 per dumped layer (4 layers for 2x2 interleaved arrays)
     reshade::api::resource_desc rd(desc.texture.width, desc.texture.height, 1, 1,
                                    desc.texture.format, 1,
                                    reshade::api::memory_heap::readback,
                                    reshade::api::resource_usage::copy_dest);
-    if (!dev->create_resource(rd, nullptr, reshade::api::resource_usage::copy_dest, &c.readback) || !c.readback.handle)
+    for (uint32_t sl = 0; sl < c.dumpLayers; ++sl)
     {
-        logf("ERR readback create role=%s slot=%u %ux%u fmt=%u", role_name(role), c.slot,
-             desc.texture.width, desc.texture.height, (unsigned)desc.texture.format);
-        return nullptr;
+        if (!dev->create_resource(rd, nullptr, reshade::api::resource_usage::copy_dest, &c.readback[sl]) || !c.readback[sl].handle)
+        {
+            logf("ERR readback[%u] create role=%s slot=%u %ux%u fmt=%u", sl, role_name(role), c.slot,
+                 desc.texture.width, desc.texture.height, (unsigned)desc.texture.format);
+            destroy_capture_gpu(dev, c);
+            return nullptr;
+        }
     }
 
     if (c.msaa)
@@ -504,8 +569,8 @@ static void on_init_resource(reshade::api::device *dev, const reshade::api::reso
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_track[res.handle] = { initial_state, true, g_present, 0 };
     if (desc.type == reshade::api::resource_type::texture_2d &&
-        ((desc.texture.width == 960 && desc.texture.height == 544) ||
-         (desc.texture.width == 1920 && desc.texture.height == 1088)) &&
+        (is_half_res(desc.texture.width, desc.texture.height) ||
+         is_full_res(desc.texture.width, desc.texture.height)) &&
         g_resLog < 400)
     {
         ++g_resLog;
@@ -553,11 +618,11 @@ static void tag_mrt_signature(reshade::api::device *dev, uint32_t count, const r
         ensure_capture(dev, r[i], d[i]);
     }
 
-    // Dual-MRT Material Pass: RT0 & RT1 are both 960x544 R11G11B10_FLOAT x4 (no RT2)
+    // Dual-MRT Material Pass: RT0 & RT1 are both half-res R11G11B10_FLOAT x4 (no RT2)
     if (count >= 2 && validCount == 2 && r[0].handle && r[1].handle && r[0] != r[1] &&
-        d[0].texture.width == 960 && d[0].texture.height == 544 &&
+        is_half_res(d[0].texture.width, d[0].texture.height) &&
         d[0].texture.format == reshade::api::format::r11g11b10_float && d[0].texture.samples == 4 &&
-        d[1].texture.width == 960 && d[1].texture.height == 544 &&
+        d[1].texture.width == d[0].texture.width && d[1].texture.height == d[0].texture.height &&
         d[1].texture.format == reshade::api::format::r11g11b10_float && d[1].texture.samples == 4)
     {
         auto it0 = g_resToIdx.find(r[0].handle);
@@ -575,9 +640,9 @@ static void tag_mrt_signature(reshade::api::device *dev, uint32_t count, const r
             logf("role-tag slot=%u res=%llu -> MAT_RT1", g_caps[it1->second].slot, (unsigned long long)r[1].handle);
         }
     }
-    // Single-MRT 960x544 R11G11B10 x4 (SceneColor / Combine target)
+    // Single-MRT half-res R11G11B10 x4 (SceneColor / Combine target)
     else if (validCount == 1 && r[0].handle &&
-             d[0].texture.width == 960 && d[0].texture.height == 544 &&
+             is_half_res(d[0].texture.width, d[0].texture.height) &&
              d[0].texture.format == reshade::api::format::r11g11b10_float && d[0].texture.samples == 4)
     {
         auto it0 = g_resToIdx.find(r[0].handle);
@@ -669,6 +734,7 @@ static void on_barrier(reshade::api::command_list *cl, uint32_t count,
         if ((new_s & kBad) != 0) continue;
 
         ++c.barrierHits;
+        c.lastBarrierOrder = ++g_barrierOrder;
 
         // Rate-limit captures and never overwrite an unmapped readback buffer.
         if (c.readyToMap || c.hasStaged) continue;
@@ -686,7 +752,12 @@ static void on_barrier(reshade::api::command_list *cl, uint32_t count,
         }
         else
         {
-            cl->copy_texture_region(c.res, 0, nullptr, c.readback, 0, nullptr);
+            const uint32_t mipCount = c.desc.texture.levels > 0 ? c.desc.texture.levels : 1;
+            for (uint32_t sl = 0; sl < c.dumpLayers; ++sl)
+            {
+                if (c.readback[sl].handle)
+                    cl->copy_texture_region(c.res, sl * mipCount, nullptr, c.readback[sl], 0, nullptr);
+            }
             c.copiedPresent = g_present;
             c.copiedFrame = g_frame;
             c.readyToMap = true;
@@ -745,7 +816,7 @@ static void on_render_technique(reshade::api::effect_runtime *, reshade::api::ef
                             reshade::api::resource_usage::copy_dest);
                 cl->barrier(c.resolveTex, reshade::api::resource_usage::unordered_access,
                             reshade::api::resource_usage::copy_source);
-                cl->copy_texture_region(c.resolveTex, 0, nullptr, c.readback, 0, nullptr);
+                cl->copy_texture_region(c.resolveTex, 0, nullptr, c.readback[0], 0, nullptr);
                 cl->barrier(c.resolveTex, reshade::api::resource_usage::copy_source,
                             reshade::api::resource_usage::unordered_access);
 
@@ -765,7 +836,7 @@ static void on_render_technique(reshade::api::effect_runtime *, reshade::api::ef
                             reshade::api::resource_usage::copy_dest);
                 cl->barrier(c.resolveTex, reshade::api::resource_usage::resolve_dest,
                             reshade::api::resource_usage::copy_source);
-                cl->copy_texture_region(c.resolveTex, 0, nullptr, c.readback, 0, nullptr);
+                cl->copy_texture_region(c.resolveTex, 0, nullptr, c.readback[0], 0, nullptr);
                 cl->barrier(c.resolveTex, reshade::api::resource_usage::copy_source,
                             reshade::api::resource_usage::resolve_dest);
 
@@ -799,7 +870,7 @@ static void on_render_technique(reshade::api::effect_runtime *, reshade::api::ef
             if ((cur & kSafeRead) == 0) continue;
 
             cl->barrier(c.res, cur, reshade::api::resource_usage::copy_source);
-            cl->copy_texture_region(c.res, 0, nullptr, c.readback, 0, nullptr);
+            cl->copy_texture_region(c.res, 0, nullptr, c.readback[0], 0, nullptr);
             cl->barrier(c.res, reshade::api::resource_usage::copy_source, cur);
             c.lastStagedPresent = g_present;
             c.copiedPresent = g_present;
@@ -816,13 +887,13 @@ static void write_manifest()
 {
     char tmpPath[MAX_PATH];
     char finalPath[MAX_PATH];
-    sprintf_s(tmpPath, "%s\\manifest.json.tmp", kOutDir);
-    sprintf_s(finalPath, "%s\\manifest.json", kOutDir);
+    sprintf_s(tmpPath, "%s\\manifest.json.tmp", g_outDir);
+    sprintf_s(finalPath, "%s\\manifest.json", g_outDir);
 
     FILE *f = nullptr;
     if (fopen_s(&f, tmpPath, "wb") != 0 || !f) return;
-    fprintf(f, "{\n  \"version\": 2,\n  \"present\": %u,\n  \"frame\": %u,\n  \"updated_ms\": %llu,\n  \"slots\": [\n",
-            g_present, g_frame, (unsigned long long)epoch_ms());
+    fprintf(f, "{\n  \"version\": 3,\n  \"present\": %u,\n  \"frame\": %u,\n  \"full_w\": %u,\n  \"full_h\": %u,\n  \"updated_ms\": %llu,\n  \"slots\": [\n",
+            g_present, g_frame, g_fullW, g_fullH, (unsigned long long)epoch_ms());
     bool first = true;
     for (const auto &c : g_caps)
     {
@@ -831,15 +902,15 @@ static void write_manifest()
         first = false;
         fprintf(f,
                 "    {\"slot\": %u, \"role\": \"%s\", \"res\": %llu, \"w\": %u, \"h\": %u, "
-                "\"fmt\": %u, \"samples\": %u, \"levels\": %u, \"layers\": %u, \"pitch\": %u, "
+                "\"fmt\": %u, \"samples\": %u, \"levels\": %u, \"layers\": %u, \"layers_dumped\": %u, \"pitch\": %u, "
                 "\"in_frame\": %s, \"frame\": %u, \"present\": %u, \"epoch_ms\": %llu, "
-                "\"barrier_hits\": %u, \"rtv_sig\": \"%s\", \"file\": \"%s\"}",
+                "\"barrier_hits\": %u, \"barrier_order\": %u, \"rtv_sig\": \"%s\", \"file\": \"%s\"}",
                 c.slot, role_name(c.role), (unsigned long long)c.res.handle,
                 c.desc.texture.width, c.desc.texture.height, (unsigned)c.desc.texture.format,
                 c.desc.texture.samples, c.desc.texture.levels, c.desc.texture.depth_or_layers,
-                c.dumpPitch, c.inFrameBarrier ? "true" : "false",
+                c.dumpLayers, c.dumpPitch, c.inFrameBarrier ? "true" : "false",
                 c.dumpFrame, c.dumpPresent, (unsigned long long)c.dumpEpochMs,
-                c.barrierHits, c.rtvSig.c_str(), c.dumpFile.c_str());
+                c.barrierHits, c.lastBarrierOrder, c.rtvSig.c_str(), c.dumpFile.c_str());
     }
     fprintf(f, "\n  ]\n}\n");
     fclose(f);
@@ -851,6 +922,7 @@ static void on_present(reshade::api::command_queue *, reshade::api::swapchain *,
                        uint32_t, const reshade::api::rect *)
 {
     ++g_present;
+    g_barrierOrder = 0;
 }
 
 static void on_reshade_present(reshade::api::effect_runtime *runtime)
@@ -875,13 +947,9 @@ static void on_reshade_present(reshade::api::effect_runtime *runtime)
     static uint32_t dumpLogCount = 0;
     for (auto &c : g_caps)
     {
-        if (!c.ready || !c.readyToMap || !c.readback.handle) continue;
+        if (!c.ready || !c.readyToMap || !c.readback[0].handle) continue;
         // Wait at least 3 presents so GPU copy has fully retired.
         if (g_present < c.copiedPresent + 3) continue;
-
-        reshade::api::subresource_data sd = {};
-        if (!dev->map_texture_region(c.readback, 0, nullptr, reshade::api::map_access::read_only, &sd))
-            continue;
 
         char fname[128];
         sprintf_s(fname, "slot_%02u_%s_%ux%u_fmt%u.bin",
@@ -889,30 +957,50 @@ static void on_reshade_present(reshade::api::effect_runtime *runtime)
                   (unsigned)c.desc.texture.format);
         char tmpPath[MAX_PATH];
         char dstPath[MAX_PATH];
-        sprintf_s(tmpPath, "%s\\%s.tmp", kOutDir, fname);
-        sprintf_s(dstPath, "%s\\%s", kOutDir, fname);
+        sprintf_s(tmpPath, "%s\\%s.tmp", g_outDir, fname);
+        sprintf_s(dstPath, "%s\\%s", g_outDir, fname);
 
         FILE *f = nullptr;
         if (fopen_s(&f, tmpPath, "wb") == 0 && f)
         {
-            fwrite(sd.data, 1, (size_t)sd.row_pitch * c.desc.texture.height, f);
-            fclose(f);
-            MoveFileExA(tmpPath, dstPath, MOVEFILE_REPLACE_EXISTING);
-            c.dumpFile = fname;
-            c.dumpPitch = sd.row_pitch;
-            c.dumpFrame = c.copiedFrame;
-            c.dumpPresent = c.copiedPresent;
-            c.dumpEpochMs = epoch_ms();
-            anyDumped = true;
-            if (dumpLogCount < 48)
+            bool allOk = true;
+            uint32_t pitch0 = 0;
+            for (uint32_t sl = 0; sl < c.dumpLayers; ++sl)
             {
-                ++dumpLogCount;
-                logf("dump slot=%u role=%s %ux%u fmt=%u pitch=%u present=%u file=%s",
-                     c.slot, role_name(c.role), c.desc.texture.width, c.desc.texture.height,
-                     (unsigned)c.desc.texture.format, sd.row_pitch, c.copiedPresent, fname);
+                reshade::api::subresource_data sd = {};
+                if (!c.readback[sl].handle ||
+                    !dev->map_texture_region(c.readback[sl], 0, nullptr, reshade::api::map_access::read_only, &sd))
+                {
+                    allOk = false;
+                    break;
+                }
+                if (sl == 0) pitch0 = sd.row_pitch;
+                fwrite(sd.data, 1, (size_t)sd.row_pitch * c.desc.texture.height, f);
+                dev->unmap_texture_region(c.readback[sl], 0);
+            }
+            fclose(f);
+            if (allOk && pitch0 > 0)
+            {
+                MoveFileExA(tmpPath, dstPath, MOVEFILE_REPLACE_EXISTING);
+                c.dumpFile = fname;
+                c.dumpPitch = pitch0;
+                c.dumpFrame = c.copiedFrame;
+                c.dumpPresent = c.copiedPresent;
+                c.dumpEpochMs = epoch_ms();
+                anyDumped = true;
+                if (dumpLogCount < 48)
+                {
+                    ++dumpLogCount;
+                    logf("dump slot=%u role=%s %ux%u fmt=%u layers=%u pitch=%u present=%u file=%s",
+                         c.slot, role_name(c.role), c.desc.texture.width, c.desc.texture.height,
+                         (unsigned)c.desc.texture.format, c.dumpLayers, pitch0, c.copiedPresent, fname);
+                }
+            }
+            else
+            {
+                DeleteFileA(tmpPath);
             }
         }
-        dev->unmap_texture_region(c.readback, 0);
         c.readyToMap = false;
     }
 
@@ -946,8 +1034,9 @@ extern "C" __declspec(dllexport) BOOL AddonInit(HMODULE self, HMODULE runtime)
     if (slash) slash[1] = 0;
     strcat_s(path, "cod_live_addon.log");
     g_log = _fsopen(path, "a", _SH_DENYNO);
-    CreateDirectoryA(kOutDir, nullptr);
-    logf("AddonInit v2 (in-frame barrier + CS unpack + manifest)");
+    init_out_dir();
+    CreateDirectoryA(g_outDir, nullptr);
+    logf("AddonInit v2.3 (dynamic res + 4-slice 2x2 arr + in-frame barrier + CS unpack) out=%s", g_outDir);
     if (!reshade::register_addon(self, runtime)) return FALSE;
     reshade::register_event<reshade::addon_event::init_resource>(on_init_resource);
     reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
