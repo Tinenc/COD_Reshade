@@ -2,7 +2,13 @@
 
 **F8 面板交接**　以[界面与交互设计](docs/f8/README.md)和[三模式原型](docs/f8/F8-Three-Modes.html)为准。总览和右栏保留原有视野。单项可从 06A 切到 06B，Esc 回到原布局及分组。原型展示 13 个诊断项，使用模拟数据。
 
+> **2026-12-25 晚 v2.2 根因治理与 6 路核心真实运行时缓冲闭环**：通过同构建 `COD_RDC_cod_frame1759.rdc` 193-Pass 全量 DXIL 反汇编，查明 IW9 采用 **Visibility Buffer PrePass + Forward+/SSS 混合管线** 及 **D3D12 Transient Heap Aliasing**（核心 G-buffer 在帧末被显存别名覆写，导致此前帧尾回读全部错位/脏数据）。已重构 [src/cod_live_addon.cpp](src/cod_live_addon.cpp) 为 v2.2：在 `on_barrier`（写→读切换瞬间）执行纯只读拷贝暂存（4x MSAA 暂存加 `render_target` 标志），在帧末安全的 `on_render_technique` 用动态编译的 Compute Shader (`Texture2DMS<uint>.Load(xy,0)`) 无损解包 4x `R16_UINT` 几何法线、Resolve 双 MRT 材质目标、并直接拷贝帧末存活的 `1920×1088 R16_FLOAT` 原生线性深度 `FloatZ`，输出原子 `manifest.json`（彻底淘汰数组下标）。[live_buffers_worker.py](live_buffers_worker.py) 按硬件指纹+RTV 签名映射并优化至冷解码 496 ms / 增量 1.9 ms，[studio_preview/f8_channels.py](studio_preview/f8_channels.py) 已解锁 `04 线性深度` 真实源。实机 3840×2160 多人 3D 特战兵大厅两次独立重启验证零崩溃、零漂移，实时接入 **6 路真实引擎缓冲**：**`04 线性深度` (`FLOATZ_1920`)、`05 基础色/漫射基底` (`MAT_RT1`)、`06A 几何法线` (`GEOM_NORMAL_X4` CS解包)、`06B 弯曲/着色法线` (`GTAO_BENT_ARR4` hi16)、`09 环境光遮蔽` (`GTAO_BENT_ARR4` lo8)、`10 反射/高光分离` (`MAT_RT0`)**；`07 粗糙度` 经 193-Pass 反汇编实证 IW9 Forward+ 无独立粗糙度 RT，诚实标注“未输出”。证据归档于 `output/cod_hq_live/live_buffers/verified_v2/`。
+
+> **2026-12-25 真实运行时 G-buffer 接入（旧版 v1 记录）**：ReShade 6.9.1 通过 `dxgi.dll` 载入 COD HQ（原 TinecmaTool `d3d12.dll` 已备份到 `output/reshade_probe/backup/`）；`CodLive.addon64` 使用空 ReShade pass 取得命令列表回调，在 960×544 MSAA 场景资源上执行 `resolve_texture_region` + 只读回读并恢复原状态。当前 F8 的 **05 基础色、06A 几何法线、06B 着色法线、07 粗糙度、10 反射贡献**已接入真实捕获（部分语义为候选，UI 标注“真实捕获”）；`04 线性深度`仍为“未输出”。原始 slot 在桌面 `cod_live_capture`，`live_buffers_worker.py` 解码到 `output/cod_hq_live/live_buffers/state.json`；F8 只在该状态 3 秒内有效时使用真实图。F8 面板进程为 `f8overlay3`、主机 `f8host6`、解码 worker `livebuffers2`（o2ctl 服务）。F8 只在 COD 为前台时响应；Edge 等其它窗口在前台时隐藏。
+
 首轮实机验收只看 04 线性深度。在实际游戏场景中横移后返回，核对源帧递增和近远遮挡关系。断开后清除旧图，保留原有通道选择。
+
+> **2026-12-25 F8 实机面板**：`cod_overlay.py` 已按 [F8 设计](docs/f8/README.md) 改为 **F8 呼出/收起**的三模式面板（`cod_f8.py`、`studio_preview/f8_channels.py`）。实机 3840×2160 已验证：F8 显示/隐藏、总览中心透明且保留游戏全幅、右侧悬浮四行及 06A/06B 拆分、全屏单项与左侧折叠菜单、实时帧号/通道随游戏更新。面板只读取当前会话的实时图像与推导通道，不读取历史 RDC 抓帧；04 线性深度当前显示“未输出”。12 项实时推导在实机确认，04 真实引擎深度尚未接入；后续接入实时深度源时只需替换 `f8_channels.load()` 的 04 分支。
 
 ## 早期版本记录
 
@@ -95,5 +101,5 @@
 | 客户端负责人及开发构建 | Steam 构建 26884249；版本串 13.5.30138022[d5-124.40]10517+11.7[7500][1797962734.pl.Ga.steam][000422]；未发现官方开发版 SDK，授权类型待客户端负责人确认 |
 | SDK、示例工程或源码入口 | 未定位到官方 SDK/示例；当前接口为 TinecmaTool 双代理（Steam-Cod Development 1.46.0.0，commit 1909a0c5…）+ API Monitor pending 脚本 |
 | 工具目标分支及版本 | 预览：GraphicsDebuggerDF BreadDevelopment qTinecmaTool 1.46.150（profile_cod）；代理加载：GraphicsDebugger-Steam-Cod Development TinecmaTool.dll 1.46.0.0 |
-| 首项可演示成果 | 已完成：最终图像（外部窗口捕获）与客户端帧号（代理 Present，与 HUD 一致）实时进入 TinecmaTool 预览、HTML 与游戏内叠加（F9 切换）；断开显式提示（见 output/cod_hq_live/REPORT.md） |
+| 首项可演示成果 | 已完成：最终图像与客户端帧号实时进入预览/HTML；**F8 游戏内三模式面板**按 docs/f8 交互实机验证（总览/右侧悬浮/全屏单项、F8 切换、Alt 点击、实时推导 12/13，04 未输出）；断开显式提示（见 output/cod_hq_live/REPORT.md） |
 | 最终验收依据 | 现有：工具窗口/HTML/外部捕获/游戏内叠加实机记录、24 项状态表、断线与退出记录；仍缺：引擎交换链内视口实测、ReShade、其余 23 通道与性能预算 |

@@ -6,6 +6,8 @@
 > **2026-12-24 实时通道与全屏更新**：外部捕获主机每帧基于当前实时最终图像生成 23 个**实时推导**通道（01–24，04 保持真实外部捕获），写入不可变帧目录 `output/cod_hq_live/live_channels/f_<frame>/` 和 `state.json`；三端（TinecmaTool 预览、HTML、游戏内叠加）全部改用实时帧数据，不再读取静态 #2094 样本。游戏内叠加默认铺满 COD 窗口客户区（实机 3840×2160 验证），F9 切换保持；TinecmaTool COD 预览可缩放并默认最大化，HTML 画布随窗口宽度铺满。
 >
 > **2026-12-24 真实引擎通道接入**：在当前 Steam 构建上通过 TinecmaTool 的 RenderDoc 应用内 API 抓取 `COD_RDC_cod_frame1759.rdc`（1.38 GB，角色预览画面），用只读回放导出真实渲染目标，已接入 **10 项真实捕获 + 2 项真实深度推导**（01/03/08/11/12/13/15/17/19/22/23/24）；其余 11 项保留实时推导并明确标注。真实通道是 **RDC 单帧、非实时**，不冒充连续输出；三端优先显示真实捕获并标注来源/事件/资源号。[状态](real_channels/state.json) · [真实通道缩略图](real_channels_contact.png) · [TinecmaTool 实机预览](real_tinecma_host.png) · [叠加预览](real_overlay_preview.png)。历史 #2094 数据保留在 `output/buffers` 供对照，不再被 COD 实时界面读取。
+>
+> **2026-12-25 F8 游戏内面板**：按 [F8 设计](../../docs/f8/README.md) 与三模式原型替换旧 F9 总览。`cod_overlay.py` + `cod_f8.py` 在 COD 运行时以 F8 呼出/收起面板：4×4 总览保留中心透明区域和全幅游戏画面，右侧悬浮四行（材质组 06A/06B 拆分），全屏单项带可折叠左菜单；`1/2/3` 布局、`G/B/L` 分组、`←/→` 通道、`M` 菜单、`Esc` 返回、按住 `Alt` 点击，普通状态完全鼠标穿透。面板只读取当前会话实时帧与推导通道，**不读取历史 RDC**；当前 **12/13 实时推导、04 线性深度显示“未输出”**。实机 3840×2160 已验证 F8 显示/隐藏、总览、右侧悬浮、全屏单项与实时更新；证据：[f8_real_grid_small.png](f8_real_grid_small.png) · [f8_real_on.png](f8_real_on.png) · [f8_real_off.png](f8_real_off.png) · [f8_real_rail_mat.png](f8_real_rail_mat.png) · [f8_real_single.png](f8_real_single.png) · [f8_real_overlay.log](f8_real_overlay.log)。
 
 ## 结论
 
@@ -15,7 +17,7 @@
 | 客户端帧号 | 与 TinecmaTool 内置 HUD `Frame: N` 一致；124/124 次采样逐值相等 | [frame_pairing.json](frame_pairing.json) · [rdcmonitor_log.txt](rdcmonitor_log.txt) |
 | 帧号随画面变化 | 代理 Present 计数 ~60 Hz，像素 ~4 Hz，实时推导随每帧更新（帧目录 `f_<frame>`） | [live_fullscreen.json](live_fullscreen.json) · [live_fullscreen_host.log](live_fullscreen_host.log) |
 | 实时推导通道 | 每帧 23 个 BMP；实机 3840×2160 下推导帧 11→26→836 持续递增，23 个通道齐全；HTML 24 项切换/暂停对照通过 | `output/cod_hq_live/live_channels/` · 合成 `tests/cod_live.py` |
-| 游戏内叠加（F9，全屏） | 外部顶层点击穿透窗口铺满 COD 客户区（3840×2160），中心实时最终图像 + 外围 12 格实时推导；F9 切换生效；游戏保持响应并正常退出 | [live_fullscreen_on2.png](live_fullscreen_on2.png) · [live_fullscreen_on2_crop.png](live_fullscreen_on2_crop.png) · [live_fullscreen_overlay.log](live_fullscreen_overlay.log) · [live_fullscreen.json](live_fullscreen.json) |
+| 游戏内 F8 三模式面板 | 3840×2160 实机：F8 显示/隐藏；总览中心透明保留原画面；右侧悬浮材质组 06A/06B 拆分；全屏单项折叠菜单；实时帧号与 12/13 推导通道更新；04 线性深度保持“未输出” | [f8_real_grid_small.png](f8_real_grid_small.png) · [f8_real_on.png](f8_real_on.png) · [f8_real_off.png](f8_real_off.png) · [f8_real_rail_mat.png](f8_real_rail_mat.png) · [f8_real_single.png](f8_real_single.png) · [f8_real_overlay.log](f8_real_overlay.log) |
 | 断开提示 | 关闭游戏后预览显示“数据源已断开 · 最后帧 #N”，不切回测试内容 | [disconnect_game.json](disconnect_game.json) · [disconnect_game_overview.png](disconnect_game_overview.png) |
 | 引擎视口/交换链内绘制 | 未完成（没有向 COD 交换链绘制；ReShade 在 COD HQ 未验证） | — |
 | 24 通道 | 04 最终图像为真实实时捕获；RDC frame 1759 真实捕获 10 项 + 真实深度推导 2 项；其余 11 项保留实时推导（明确标注） | 见下文真实通道表 |
@@ -32,7 +34,7 @@
 | 持续输出最终颜色 | 外部窗口捕获 | `PrintWindow(hwnd, …, PW_RENDERFULLCONTENT=2)` 取 3840×2160 窗口面（含 TinecmaTool HUD），缩到 480×272；约 4 fps |
 | 实时推导 23 通道 | 可用 | 主机对当前最终图像逐帧计算 BMP（基础色近似、亮度深度伪图、屏幕空间法线/切线、AO、高光、帧间差分运动等），写入不可变帧目录 |
 | 输出引擎原始缓冲 | 单帧 RDC 已接入 | 抓帧 `COD_RDC_cod_frame1759.rdc`（1.38 GB）已导出真实通道并进入三端；历史 `COD_RDC_cod_frame8980.rdc` 无可识别通道。连续引擎通道输出仍未接入 |
-| 游戏视口内绘制 | 外部顶层窗口叠加 | 不向交换链绘制；F9 切换、点击穿透、非前台自动隐藏 |
+| 游戏视口内绘制 | 外部顶层 F8 面板 | 不向交换链绘制；F8 切换、Alt 点击、非前台自动隐藏 |
 | ReShade 支持 | 待确认 | 未在 COD HQ 上测过 ReShade |
 | API Monitor | 可用但 `monitor.dump()` D3D12 回读仍为占位符 | 当前通过外部捕获主机而不是向游戏进程注入 D3D12 工作 |
 
@@ -46,14 +48,21 @@
 | `cod_real_capture.py` · `real_export.py` | 真实通道抓取链路：`--trigger` 触发 RenderDoc 单帧抓取；只读回放导出 960×544 / 3840×2160 渲染目标原始数据；主机侧解码、映射当前构建通道并原子写入 `real_channels/`。不向游戏进程增加 D3D 工作 |
 | `studio_preview/__init__.py` | COD 预览（高对比度、可缩放、默认最大化）：4×4 总览外围 12 格优先真实捕获/真实深度推导，其余实时推导并标注；中心为实时最终图像；单项 04 为实时最终图像；断开横幅 |
 | `studio_web.py` · `src/cod_live.html` | 仅本机随机端口 HTML 查看器：`/status`、`/frame/<ch>`；暂停按不可变帧目录 hold 同一帧；画布铺满窗口宽度；侧栏标注“真实/推导”，信息面板区分真实 RDC 单帧与实时推导 |
-| `cod_overlay.py` · `Open_COD_Overlay.cmd` | 游戏内叠加（高对比度，默认不透明度 255）：置顶、点击穿透、不抢焦点的分层窗口**铺满 COD 客户区**（`--windowed` 恢复居中面板）；中心实时最终图像 + 外围真实捕获/实时推导；F9 切换（0.4 s 去抖），非前台自动隐藏 |
+| `cod_overlay.py` · `cod_f8.py` · `Open_COD_Overlay.cmd` | 游戏内 **F8 三模式面板**：4×4 总览 / 右侧悬浮 / 全屏单项；Alt 点击检查、普通状态点击穿透、逐像素透明、中心保留原游戏画面；只读当前会话实时帧与推导通道（不读 RDC），04 未输出；F8 切换，非前台自动隐藏 |
 | `cod_tool.py` · `Open_COD_Live.cmd` | 一键启动主机 + 叠加 + 独立配置 `studio/profile_cod` 的 qTinecmaTool 预览 + HTML；关闭预览后自动停止全部子进程 |
 | `tests/cod_live.py` · `tests/cod.cjs` · `tests/cod_host_check.py` | 无游戏合成端到端测试：主机→共享内存→HTML/Edge（24 项切换/暂停/返回总览）→TinecmaTool 预览→断开 |
 | `tests/cod_overlay.py` | 无游戏合成测试：全屏 1280×720 面板、实时推导格、冻结状态、分层窗口非黑、`WM_HOTKEY`、show/hide、屏幕级 A/B/A |
 | `tests/cod_real.py` | 无游戏真实通道合并测试：状态/metadata、图片优先、Web 单通道渲染、叠加渲染与真实来源字段 |
 | `watchdog.py` | COD 专用 watchdog：锁在 `output/`；`hq`/`sp26` 仅观察永不终止；ABORT+NOGO 先落盘；`reset --confirm-healthy` 唯一清 NOGO；所有实时启动器先执行 `check_locks()` |
 
-### 游戏内叠加预览（F9）
+### 游戏内 F8 面板（2026-12-25，覆盖下方旧 F9 记录）
+
+- `cod_f8.py` 按 `docs/f8/README.md` 实现四列总览、右侧悬浮与全屏单项；`compose()` 返回 RGBA 面板和命中区域，透明中心 alpha=0。
+- `cod_overlay.py` 负责会话循环：F8 热键/轮询（按键锁存，避免 4K 合成期间漏按）、Alt 按住时移除点击穿透、游戏非前台隐藏、停止合成但保留布局/分组/通道/菜单状态。
+- `studio_preview/f8_channels.py` 定义 13 个 F8 诊断项与当前实时推导通道的映射；`load(4, ...)` 始终返回“未输出”，不读取 `real_channels/`。
+- 实机 3840×2160：总览中心保持原游戏全幅，F8 隐藏恢复原画面，再次 F8 恢复；右侧悬浮材质组显示 05/06A/06B/07/08；全屏单项 05 显示实时推导并保留菜单状态。
+
+### 旧游戏内叠加预览（F9，历史记录）
 
 - `python cod_overlay.py`（或 `Open_COD_Overlay.cmd` 同时启动主机；`Open_COD_Live.cmd` 也会启动叠加）读取 `Local\COD_HQLiveV1` 与 `live_channels`，默认使用 COD 客户区尺寸生成全屏面板；`--windowed` 保留旧的居中紧凑面板。实机 3840×2160 下叠加 `rect=3840×2160 @ (0,0)`，客户区一致。
 - 高对比度样式：更亮底色/不透明分层、微软雅黑粗体亮色文字、2 px 高亮边框、深色“实时推导”角标；等待格显示“等待实时推导 / 捕获主机启动后生成”。`--opacity` 默认 255。

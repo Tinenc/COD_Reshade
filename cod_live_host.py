@@ -264,6 +264,7 @@ def main():
     frozen = False
     prev_data = None
     publish_seq = 0
+    last_fnum = 0
     worker = None
     if not a.no_derive:
         worker = ChannelWorker()
@@ -306,10 +307,13 @@ def main():
                             pub.set_flags(0)
                             print('host recovered: frame changed at client_frame=%s' % cap_frame, flush=True)
                         publish_seq += 1
-                        pub.publish(data, src[0], src[1], fmt=0, pixel_frame=cap_frame, flags=0)
+                        fnum = cap_frame if cap_frame > last_fnum else last_fnum + 1
+                        last_fnum = fnum
+                        pub.publish(data, src[0], src[1], fmt=0,
+                                    client_frame=fnum, pixel_frame=fnum, flags=0)
                         published += 1
                         if worker is not None:
-                            worker.submit(data, prev_data, publish_seq, cap_frame, cap_frame)
+                            worker.submit(data, prev_data, publish_seq, fnum, fnum)
                             prev_data = data
                         dump_every += 1
                         if a.dump and dump_every >= max(1, int(a.fps)):

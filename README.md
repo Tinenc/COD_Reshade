@@ -6,12 +6,12 @@
 
 先用 Steam 启动 COD HQ 并进入主菜单，再双击 [Open_COD_Live.cmd](Open_COD_Live.cmd)。它会同时启动外部捕获主机、游戏内叠加预览、独立配置（`studio/profile_cod`）的 qTinecmaTool 预览和本机 HTML 查看器；关闭预览后主机、叠加与本地服务自动停止。只要游戏内叠加和捕获主机可用 [Open_COD_Overlay.cmd](Open_COD_Overlay.cmd)；只用 HTML 时可单独运行 `python studio_web.py`（设 `MATERIAL_STUDIO_SOURCE=cod`）。
 
-- 游戏内叠加：[cod_overlay.py](cod_overlay.py) 将高对比度 4×4 总览**铺满 COD 窗口客户区**（默认 `--windowed` 可退回居中紧凑面板），中心实时最终图像 + 外围 12 格（真实捕获优先，其余实时推导），以置顶、点击穿透的分层窗口显示（默认不透明度 255）；**F9 切换显示/隐藏**（全局热键，`RegisterHotKey`，0.4 s 去抖），游戏不在前台或最小化时自动隐藏，切回游戏自动恢复。它不注入游戏进程、不向交换链绘制；捕获主机的 `PrintWindow` 不会抓到叠加内容。
+- 游戏内 F8 渲染缓冲面板：[cod_overlay.py](cod_overlay.py) + [cod_f8.py](cod_f8.py) 按 [F8 布局与交互](docs/f8/README.md) 将 4×4 总览、右侧悬浮和全屏单项叠加在 COD 客户区上。**F8 显示/收起**，`1/2/3` 切换布局，`G/B/L` 切分组，`←/→` 切通道，`M` 收起单项左菜单，`Esc` 返回/关闭，按住 `Alt` 点击检查；松开 `Alt` 时窗口完全穿透，总览中心和侧栏后方透明，游戏保持原始尺寸和位置。面板只读取当前会话的实时帧和推导通道，不读取历史 RDC 抓帧；无实时源的 04 线性深度明确显示“未输出”。它不注入游戏进程、不向交换链绘制；捕获主机的 `PrintWindow` 不会抓到叠加内容。
 - 预览、HTML 与游戏内叠加显示来源 `COD HQ`、实时/断开状态与客户端帧号；04 最终图像是真实外部捕获。当前构建的 RDC 单帧真实通道已接入 **12 项**（01/03/08/11/12/13/15/17/19/22/23/24，其中 2 项为真实深度推导，来自 `COD_RDC_cod_frame1759.rdc`），三端用黄色“真实捕获/真实深度推导”角标与“非实时”说明区分；其余 11 项由当前实时最终图像逐帧推导并标注“实时推导（基于当前最终图像，非引擎 GBuffer）”。每帧推导结果写入 `output/cod_hq_live/live_channels/f_<frame>/`（不可变帧目录 + `state.json`），暂停时仍可对照同一帧。断开后显示“数据源已断开 · 最后帧 #N”，不切回测试内容。真实/推导目录可分别通过 `COD_REAL_CHANNEL_DIR` / `COD_LIVE_CHANNEL_DIR` 重定向。
-- 客户端帧号来自 [COD 专用 DXGI 代理](src/cod_live/dxgi_proxy.cpp)（基于本机 GraphicsDebugger-Steam-Cod 双代理改动，只做 Present 无锁计数与共享内存发布），与 TinecmaTool HUD 的 `Frame:` 逐值一致。
+- 客户端帧号来自 [COD 专用 DXGI 代理](src/cod_live/dxgi_proxy.cpp)（基于本机 GraphicsDebugger-Steam-Cod 双代理改动，只做 Present 无锁计数与共享内存发布），与 TinecmaTool HUD 的 `Frame:` 逐值一致。F8 面板不读取 RDC；TinecmaTool/HTML 仍可按需展示 RDC 单帧真实通道并标注“非实时”。
 - 画面来自 [外部捕获主机](cod_live_host.py)：按进程名定位 `cod.exe` 窗口并用 `PrintWindow(PW_RENDERFULLCONTENT)` 取窗口自身画面（3840×2160 缩到 480×272，约 4 fps），随后基于该帧生成 23 个实时推导通道（BMP 写入不可变帧目录）。启动前检查 watchdog 锁；连续两帧像素完全相同即标记 `frozen` 并停止推进像素发布，帧变化后恢复。游戏内叠加已验证；**引擎视口/交换链内绘制与 ReShade 未完成**；没有向游戏进程添加 D3D12 工作（早期进程内读回实验导致设备丢失，已移除，不要再启用）。
 - 代理 DLL 部署在 `Call of Duty HQ\dxgi.dll` 与 `sp26\dxgi.dll`；原件、基线差异和回退命令见 [实机报告](output/cod_hq_live/REPORT.md)。关闭计数可写桌面 `cod_live.ini`：`[live] enable=0`。
-- 合成回归（无需游戏）：`python tests\cod_live.py`（主机 / Edge / TinecmaTool 预览 / 断开 / 23 项实时推导通道）、`python tests\cod_overlay.py`（全屏叠加面板 / 实时推导格 / 冻结状态 / 对比度 / 分层窗口 / `WM_HOTKEY` / 显示隐藏 / 屏幕级 A/B/A）、`python tests\cod_real.py`（真实通道 metadata/图片/Web/叠加）。实机证据与命令见 [实机报告](output/cod_hq_live/REPORT.md)。
+- 合成回归（无需游戏）：`python tests\cod_live.py`（主机 / Edge / TinecmaTool 预览 / 断开 / 23 项实时推导通道）、`python tests\cod_overlay.py`（F8 三布局 / 状态记忆 / Alt 点击 / 透明分层窗口 / 点击穿透 / F8 热键）、`python tests\cod_real.py`（真实通道 metadata/图片/Web/F8 仅实时源）。实机证据与命令见 [实机报告](output/cod_hq_live/REPORT.md)。
 - 真实通道接入口：先抓一帧（`python cod_real_capture.py --trigger`，或指定已有 `COD_RDC_cod_frame*.rdc`），脚本通过 TinecmaTool RenderDoc 应用内 API 写 `.rdc`，只读回放导出真实渲染目标并更新 `output/cod_hq_live/real_channels/state.json`；不向游戏进程添加 D3D 工作。**抓到的是单帧真实通道，非实时**；每次抓帧文件约 0.5–1.4 GB，连续真实通道仍需 ReShade addon 或引擎侧接口。
 
 ## V3 · D3D12 实时材质测试

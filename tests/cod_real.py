@@ -12,7 +12,8 @@ sys.path.insert(0, str(ROOT))
 
 from studio_preview import live_channels  # noqa: E402
 import studio_web  # noqa: E402
-import cod_overlay as co  # noqa: E402
+import cod_f8  # noqa: E402
+from studio_preview import f8_channels  # noqa: E402
 
 OUT = ROOT / 'output' / 'cod_synthetic' / 'real_channels_test'
 
@@ -52,10 +53,15 @@ def main():
         rendered = Image.frombytes('RGBA', (960, 544), raw).convert('RGB')
         assert rendered.getpixel((480, 200)) == color, rendered.getpixel((480, 200))
         frame = bytes(480 * 272 * 4)
-        panel = co.compose_panel(frame, status, 1759, 1.0, size=(1280, 720))
+        # The F8 live panel must not borrow the historical RDC still for a
+        # live tile; it stays 未输出 until a current-session frame exists.
+        img, label, _, _ = f8_channels.load(5, frame=1759, pixels=None, fresh=True)
+        assert img is None and label == '未输出', (label, img)
+        panel, hits = cod_f8.compose(cod_f8.F8State(mode='grid'), 1280, 720, frame, status, 1759)
         assert panel.size == (1280, 720)
-        assert panel.getpixel((640, 360)) != (17, 26, 37)
-        print('PASS real channel state / meta / image / web / overlay')
+        assert panel.getpixel((640, 360))[3] == 0
+        assert any(h.kind == 'tile' and h.value == 4 for h in hits)
+        print('PASS real channel state / meta / image / web / F8 live-only panel')
     finally:
         for key, old in (('COD_REAL_CHANNEL_DIR', old_real), ('COD_LIVE_CHANNEL_DIR', old_live)):
             if old is None:

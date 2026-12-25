@@ -1,9 +1,11 @@
-"""Synthetic test for the COD in-game overlay (no game window required).
+"""Synthetic F8 overlay test (no game window required).
 
-Exercises the composed 4x4 panel, frozen state, layered window painting,
-WM_HOTKEY delivery, show/hide and a screen-level A/B/A comparison.
+Covers the three layout modes, F8 state memory, Alt-click hit testing,
+per-pixel transparency / layered-window painting and F8 hotkey delivery.
 """
 import ctypes
+import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -13,10 +15,9 @@ from PIL import Image, ImageChops, ImageGrab, ImageStat
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-import cod_overlay as co  # noqa: E402
-import cod_live_host  # noqa: E402
-from studio_preview.cod import CodPublisher, CodFeed, W, H  # noqa: E402
+import cod_f8  # noqa: E402
 from studio_preview import live_channels  # noqa: E402
+from studio_preview.cod import W, H, CodPublisher, CodFeed  # noqa: E402
 
 OUT = ROOT / 'output' / 'cod_synthetic'
 
@@ -32,149 +33,137 @@ def synthetic_frame():
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    import os
+    live_dir = OUT / 'f8_live'
+    real_dir = OUT / 'f8_real'
+    shutil.rmtree(str(live_dir), ignore_errors=True)
+    shutil.rmtree(str(real_dir), ignore_errors=True)
+    old_live = os.environ.get('COD_LIVE_CHANNEL_DIR')
     old_real = os.environ.get('COD_REAL_CHANNEL_DIR')
-    os.environ['COD_REAL_CHANNEL_DIR'] = str(OUT / 'real_channels')
-    live = {'pixel_fresh': True, 'client_fresh': True, 'client_frame': 321, 'ever_pixel': True}
-    frozen = dict(live, frozen=True)
-    offline = {'pixel_fresh': False, 'client_fresh': False, 'client_frame': 0, 'ever_pixel': True}
-    waiting = {'pixel_fresh': False, 'client_fresh': True, 'client_frame': 12, 'ever_pixel': False}
-    assert co.status_line(live, 321)[0] == 'live'
-    assert co.status_line(frozen, 321)[0] == 'frozen'
-    assert co.status_line(offline, 321)[0] == 'offline' and '#321' in co.status_line(offline, 321)[1]
-    assert co.status_line(waiting, 0)[0] == 'waiting'
-    assert co.status_line({}, 0)[0] == 'idle'
-    assert not live_channels.channel_info(4).get('derived')
-    assert all(live_channels.channel_info(n).get('derived') for n in range(1, 25) if n != 4)
-
-    frame = synthetic_frame()
-    prev = synthetic_frame().transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-    live_dir = OUT / 'live_channels'
-    old_dir = os.environ.get('COD_LIVE_CHANNEL_DIR')
     os.environ['COD_LIVE_CHANNEL_DIR'] = str(live_dir)
+    os.environ['COD_REAL_CHANNEL_DIR'] = str(real_dir)
     try:
+        frame = synthetic_frame()
+        prev = synthetic_frame().transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         assert live_channels.derive_and_write(frame.tobytes(), prev.tobytes(), 1, 321, 321, frame=321)
-        assert live_channels.has_channel(17, 321)
-        assert live_channels.load_image(17, 321) is not None
-        panel = co.compose_panel(frame.tobytes(), live, 321, 1.0, size=(1280, 720))
-        assert panel.size == (1280, 720), panel.size
-        assert panel.getpixel((640, 360)) != (11, 17, 23)
-        # outer cell 01 (top-left) now comes from live derived channels, not frame 2094
-        sample_cell = panel.crop((4, 60, 300, 180))
-        assert max(sample_cell.getextrema()[0]) > 60, sample_cell.getextrema()
-        panel.save(OUT / 'overlay_panel.png')
-        legacy = co.compose_panel(frame.tobytes(), live, 321, 1.0)
-        w, h, header, footer = co.panel_size(1.0)
-        assert legacy.size == (w, h) == (960, 616), legacy.size
+        live = {'pixel_fresh': True, 'client_fresh': True, 'client_frame': 321,
+                'ever_pixel': True, 'age_ms': 0, 'frozen': False}
+        assert cod_f8.status_text(live, 321)[1] == 'live'
+        assert cod_f8.status_text(dict(live, frozen=True), 321)[1] == 'frozen'
+        assert cod_f8.status_text(dict(live, pixel_fresh=False, ever_pixel=True), 321)[1] == 'offline'
+
+        # 4x4 overview: opaque tiles, transparent centre, all 13 hit targets.
+        state = cod_f8.F8State(visible=True, mode='grid')
+        grid, hits = cod_f8.compose(state, 1280, 720, frame.tobytes(), live, 321)
+        assert grid.size == (1280, 720)
+        assert grid.getpixel((640, 360))[3] == 0, 'overview centre must be transparent'
+        assert grid.getpixel((80, 120))[3] == 255, 'outer tile must be opaque'
+        tile_hits = [h for h in hits if h.kind == 'tile']
+        assert len(tile_hits) == 13 and all(h.value in cod_f8.f8_channels.ITEMS for h in tile_hits)
+        assert any(h.kind == 'mode' and h.value == 'grid' for h in hits)
+        grid.save(OUT / 'f8_overview.png')
+
+        # Rail: four rows, material group splits 06A / 06B; centre stays clear.
+        state = cod_f8.F8State(mode='rail', group=1)
+        rail, hits = cod_f8.compose(state, 1280, 720, frame.tobytes(), live, 321)
+        assert rail.getpixel((300, 360))[3] == 0
+        rail_tiles = [h for h in hits if h.kind == 'tile']
+        assert {h.value for h in rail_tiles} == {5, 6, 13, 7, 8}, {h.value for h in rail_tiles}
+        rail.save(OUT / 'f8_rail.png')
+
+        # Single: full overlay, menu fold, missing 04 stays explicit.
+        state = cod_f8.F8State(mode='single', channel=13)
+        single, hits = cod_f8.compose(state, 1280, 720, frame.tobytes(), live, 321)
+        assert single.getpixel((640, 360))[3] == 255
+        assert any(h.kind == 'channel' and h.value == 13 for h in hits)
+        single.save(OUT / 'f8_single.png')
+        state = cod_f8.F8State(mode='single', channel=4, expanded=False)
+        missing, _ = cod_f8.compose(state, 1280, 720, frame.tobytes(), live, 321)
+        assert missing.size == (1280, 720)
+        missing.save(OUT / 'f8_single_missing.png')
+
+        # State machine: grouping, 06A -> 06B, fold, Esc origin and F8 memory.
+        ctrl = cod_f8.Controller(cod_f8.F8State(visible=True))
+        assert ctrl.handle_key('b') and (ctrl.state.mode, ctrl.state.group) == ('rail', 1)
+        _, rail_hits = cod_f8.compose(ctrl.state, 1280, 720, frame.tobytes(), live, 321)
+        ctrl.hits = rail_hits
+        hit6 = next(h for h in rail_hits if h.kind == 'tile' and h.value == 6)
+        assert ctrl.handle_click((hit6.rect[0] + hit6.rect[2]) // 2,
+                                 (hit6.rect[1] + hit6.rect[3]) // 2) == 'tile'
+        assert (ctrl.state.mode, ctrl.state.channel, ctrl.state.origin) == ('single', 6, 'rail')
+        ctrl2 = cod_f8.Controller(cod_f8.F8State(visible=True))
+        ctrl2.change_group(1)
+        ctrl2.open_channel(6)
+        assert (ctrl2.state.mode, ctrl2.state.channel, ctrl2.state.origin) == ('single', 6, 'rail')
+        assert ctrl2.handle_key('right') and ctrl2.state.channel == 13
+        assert ctrl2.handle_key('m') and not ctrl2.state.expanded
+        assert ctrl2.handle_key('f8') and not ctrl2.state.visible
+        assert ctrl2.handle_key('f8') and ctrl2.state.visible
+        assert ctrl2.state.channel == 13 and not ctrl2.state.expanded
+        assert ctrl2.handle_key('escape') and ctrl2.state.mode == 'rail'
+        assert ctrl2.handle_key('escape') and not ctrl2.state.visible
+
+        # Click hit testing on the overview.
+        ctrl3 = cod_f8.Controller(cod_f8.F8State(visible=True))
+        grid, hits = cod_f8.compose(ctrl3.state, 1280, 720, frame.tobytes(), live, 321)
+        ctrl3.hits = hits
+        hit5 = next(h for h in hits if h.kind == 'tile' and h.value == 5)
+        assert ctrl3.handle_click((hit5.rect[0] + hit5.rect[2]) // 2,
+                                  (hit5.rect[1] + hit5.rect[3]) // 2) == 'tile'
+        assert (ctrl3.state.mode, ctrl3.state.channel) == ('single', 5)
+
+        # Layered window: transparent vs opaque, click-through toggle, hotkey.
+        import tkinter as tk
+        bg = tk.Tk()
+        bg.overrideredirect(True)
+        bg.geometry('400x300+100+100')
+        bg.configure(bg='#203040')
+        bg.attributes('-topmost', True)
+        bg.update()
+        ov = cod_f8.Overlay(ctrl3, visible=False)
+        try:
+            patch = Image.new('RGBA', (400, 300), (0, 0, 0, 0))
+            patch.paste((200, 30, 30, 255), (0, 0, 200, 300))
+            ov.set_image(patch, 100, 100)
+            ov.show()
+            ov.pump()
+            time.sleep(0.25)
+            ov.pump()
+            shot = ImageGrab.grab(bbox=(100, 100, 500, 400))
+            assert shot.getpixel((50, 150)) == (200, 30, 30), shot.getpixel((50, 150))
+            assert shot.getpixel((300, 150)) == (32, 48, 64), shot.getpixel((300, 150))
+            ov.set_interactive(True)
+            ov.pump()
+            assert cod_f8.user32.SendMessageW(ov.hwnd, cod_f8.WM_NCHITTEST, 0, 0) == cod_f8.HTCLIENT
+            ov.set_interactive(False)
+            ov.pump()
+            assert cod_f8.user32.SendMessageW(ov.hwnd, cod_f8.WM_NCHITTEST, 0, 0) == cod_f8.HTTRANSPARENT
+            cod_f8.user32.PostMessageW(ov.hwnd, cod_f8.WM_HOTKEY, cod_f8.HOTKEY_ID, 0)
+            time.sleep(0.1)
+            ov.pump()
+            assert ov.consume_hotkeys() == 1
+        finally:
+            ov.close()
+            bg.destroy()
+
+        # Shared feed smoke: still published for the live host/viewers.
+        pub = CodPublisher()
+        pub.open()
+        pub.publish(frame.tobytes(), 1920, 1080, 0, client_frame=321)
+        feed = CodFeed()
+        snap = feed.status_only()
+        assert snap['client_frame'] == 321
+        feed.close()
+        pub.close()
+        print('PASS F8 modes / state memory / click / layered window / transparency / hotkey')
     finally:
-        if old_dir is None:
+        if old_live is None:
             os.environ.pop('COD_LIVE_CHANNEL_DIR', None)
         else:
-            os.environ['COD_LIVE_CHANNEL_DIR'] = old_dir
+            os.environ['COD_LIVE_CHANNEL_DIR'] = old_live
         if old_real is None:
             os.environ.pop('COD_REAL_CHANNEL_DIR', None)
         else:
             os.environ['COD_REAL_CHANNEL_DIR'] = old_real
-    panel = legacy
-    empty = co.compose_panel(None, live, 0, 1.0)
-    assert empty.size == panel.size
-    banner = co.compose_panel(frame.tobytes(), offline, 321, 1.0)
-    assert banner.getpixel((30, header + 5))[0] > 5  # banner strip drawn
-    frozen_panel = co.compose_panel(frame.tobytes(), frozen, 321, 1.0)
-    assert frozen_panel.getpixel((30, header + 5))[0] > 5
-
-    det = cod_live_host.FreezeDetector()
-    assert not det.update(b'frame-a')
-    assert det.update(b'frame-a') and det.frozen
-    assert not det.update(b'frame-b') and not det.frozen
-
-    pub = CodPublisher()
-    pub.open()
-    pub.publish(frame.tobytes(), 1920, 1080, 0, client_frame=321)
-    feed = CodFeed()
-    snap1 = feed.status_only()
-    snap2 = feed.status_only()
-    assert snap1 is not snap2 and set(snap1) == set(snap2)
-    assert not snap1['frozen']
-    pub.set_flags(1)
-    assert feed.status_only()['frozen']
-    pub.set_flags(0)
-    assert not feed.status_only()['frozen']
-    feed.close()
-    overlay = co.Overlay(opacity=236, visible=False)
-    bg = None
-    try:
-        import tkinter as tk
-        bg = tk.Tk()
-        bg.overrideredirect(True)
-        bg.geometry('960x616+100+100')
-        bg.configure(bg='#203040')
-        bg.attributes('-topmost', True)
-        bg.update()
-
-        assert overlay.hwnd and overlay.hotkey_registered
-        overlay.set_image(panel, 100, 100)
-        overlay.show()
-        overlay.reassert_topmost()
-        overlay.pump()
-        assert co.user32.IsWindowVisible(overlay.hwnd)
-        time.sleep(0.2)
-        overlay.pump()
-        hdc = co.user32.GetWindowDC(overlay.hwnd)
-        mdc = co.gdi32.CreateCompatibleDC(hdc)
-        bmp = co.gdi32.CreateCompatibleBitmap(hdc, overlay._w, overlay._h)
-        old = co.gdi32.SelectObject(mdc, bmp)
-        ok = co.user32.PrintWindow(overlay.hwnd, mdc, 2)
-        bmi = co.cod_live_host.BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(co.cod_live_host.BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = overlay._w
-        bmi.bmiHeader.biHeight = -overlay._h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        buf = ctypes.create_string_buffer(overlay._w * overlay._h * 4)
-        co.gdi32.GetDIBits(mdc, bmp, 0, overlay._h, buf, ctypes.byref(bmi), 0)
-        co.gdi32.SelectObject(mdc, old)
-        co.gdi32.DeleteObject(bmp)
-        co.gdi32.DeleteDC(mdc)
-        co.user32.ReleaseDC(overlay.hwnd, hdc)
-        assert ok
-        img = Image.frombuffer('RGBA', (overlay._w, overlay._h), buf, 'raw', 'BGRA', 0, 1).convert('RGB')
-        ext = img.getextrema()
-        assert max(e[1] - e[0] for e in ext) > 50, ext
-        img.save(OUT / 'overlay_window.png')
-
-        # Screen-level A/B/A on a static background window.
-        bbox = (100, 100, 1060, 716)
-        A = ImageGrab.grab(bbox=bbox).convert('RGB')
-        overlay.hide()
-        time.sleep(0.2)
-        B = ImageGrab.grab(bbox=bbox).convert('RGB')
-        overlay.show()
-        overlay.reassert_topmost()
-        time.sleep(0.2)
-        overlay.pump()
-        A2 = ImageGrab.grab(bbox=bbox).convert('RGB')
-        assert A.tobytes() == A2.tobytes(), 'A/B/A screen mismatch'
-        diff = ImageStat.Stat(ImageChops.difference(A, B)).mean
-        assert sum(diff) / 3.0 > 5.0, diff
-        A.save(OUT / 'aba_A.png')
-        B.save(OUT / 'aba_B.png')
-        A2.save(OUT / 'aba_A2.png')
-
-        co.user32.PostMessageW(overlay.hwnd, co.WM_HOTKEY, co.HOTKEY_ID, 0)
-        time.sleep(0.1)
-        overlay.pump()
-        assert overlay.consume_hotkeys() == 1
-        overlay.hide()
-        assert not co.user32.IsWindowVisible(overlay.hwnd)
-        overlay.show()
-        assert co.user32.IsWindowVisible(overlay.hwnd)
-    finally:
-        if bg is not None:
-            bg.destroy()
-        overlay.close()
-        pub.close()
-    print('PASS overlay panel / frozen / layered window / WM_HOTKEY / show-hide / A-B-A')
 
 
 if __name__ == '__main__':

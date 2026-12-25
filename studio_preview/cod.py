@@ -230,6 +230,8 @@ class CodPublisher:
             self._set('magic', MAGIC)
             self._set('version', VERSION)
             self._set('source', b'COD HQ')
+        if client_frame is None and pixel_frame is not None and h['clientFrame'] == 0:
+            client_frame = pixel_frame
         if client_frame is not None:
             self._set('presentTick', now)
             self._set('clientFrame', int(client_frame))
