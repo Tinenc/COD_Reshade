@@ -1,36 +1,207 @@
-<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>F8 · 渲染缓冲面板交互示意</title>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>F8 渲染缓冲 · 三模式交互原型</title>
 <style>
-*{box-sizing:border-box}body{background:#090e13;color:#e7edf3;font:14px/1.5 "Microsoft YaHei UI",system-ui,sans-serif;margin:0}main{max-width:1400px;margin:auto;padding:13px;--muted:#a6b6c5;--hi:#f7df79;--green:#90f1d0}header,footer,.tab,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:7px;flex-wrap:wrap}header{margin:0 0 10px}button,select{color:inherit;border:1px solid #334655;background:#14202a;border-radius:4px;padding:6px 11px;font:inherit;cursor:pointer}button:focus-visible,select:focus-visible{outline:2px solid var(--hi);outline-offset:1px}button:hover{border-color:#92b6ce}button[aria-pressed="true"]{color:var(--green);background:#16312f;border-color:#5eaf9b}button:disabled{opacity:.4;cursor:default}#switch{font:700 15px Consolas,monospace;padding:7px 11px}h1{margin:0 3px;font-size:17px}small,.sub{color:var(--muted);font-size:12px}.sim{color:#ffd889;font-size:12px}#frame{position:relative;isolation:isolate;aspect-ratio:16/9;background:#080d12;container-type:inline-size;box-shadow:0 0 0 1px #34404d;overflow:hidden}
-#frame.grid{display:grid;grid-template:repeat(4,minmax(0,1fr))/repeat(4,minmax(0,1fr));gap:3px}.cell{padding:0;position:relative;min-width:0;overflow:hidden;border:0;display:block;border-radius:0;background:#0f181f;text-align:left}.metric{position:absolute;left:.6cqw;top:.55cqw;font:600 clamp(10px,1.05cqw,15px) Consolas,monospace;color:#fff;background:#091322cf;padding:2px 5px;border-left:2px solid #8ee8d1}.cell:hover:after,.cell:focus-visible:after{content:"";position:absolute;inset:0;border:2px solid var(--hi);pointer-events:none}.cell canvas{display:block;width:100%;height:100%}.center{grid-area:2/2/4/4}.label{position:absolute;bottom:0;left:0;right:0;display:flex;align-items:end;justify-content:space-between;background:linear-gradient(transparent,#03080fda 63%,#03080fef);padding:2cqw .65cqw .4cqw;line-height:1.35;font-size:clamp(10px,1.22cqw,17px);color:var(--hi);font-weight:650;text-shadow:0 1px 3px #000}.label i{font:500 clamp(9px,1.08cqw,15px) Consolas,monospace;color:#fff}.center .label{color:#fff}.ret{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:12px;height:12px;border:1px solid white;box-shadow:0 0 0 1px #0009;border-radius:50%}.one,.off,.rail{display:flex}.one .cell,.off .cell,.rail .center{width:100%;height:100%}.rail nav{position:absolute;right:1%;top:2%;width:23%;height:96%;display:grid;grid-template-rows:repeat(4,1fr);gap:.4cqw;background:#08101bd0;border:2px solid #08101b}.rail .label{font-size:clamp(9px,1.15cqw,16px)}.rail .label i{display:none}.rail .center .label{right:25%}.one .label{font-size:clamp(15px,2cqw,20px);padding:4cqw 1.5cqw 1cqw}.one .label i{font-size:clamp(12px,1.55cqw,18px)}.flag{position:absolute;left:1cqw;top:1cqw;z-index:2;pointer-events:none;font:600 clamp(10px,1.28cqw,17px) "Microsoft YaHei UI";color:white;letter-spacing:.05em;padding:.4cqw .75cqw;background:#0b131ed9;border-left:3px solid #8feacb}
-#info{margin-top:12px;border:1px solid #263744;background:#121c25;padding:12px 14px;border-radius:4px;min-height:90px}strong{color:var(--green)}#hint{margin:6px 0 0;color:#c7d4df}footer{font-size:12px;color:#abbcca;padding:10px 0 0}#reset{font-size:12px}#railgroup{margin:8px 0;justify-content:flex-end}#railgroup[hidden]{display:none}.badge{border:1px solid #3d5667;color:#b8cee0;padding:1px 6px;font-size:12px;border-radius:3px}#pick{display:flex;gap:6px;align-items:center}#pick select{max-width:150px}
-@media(max-width:740px){main{padding:8px}h1{font-size:15px}header,.tab{gap:5px}button,select{font-size:12px;padding:5px 7px}.label i{display:none}.cell .label{padding:2cqw .55cqw .3cqw}.one .label i{display:block}#info{font-size:13px}#frame.grid{gap:2px}.sub,.sim{font-size:11px}.ret{width:8px;height:8px}}
-@media(max-width:460px){.metric{font-size:8px;padding:0 2px}.rail .metric{display:none}.cell .label,.rail .label{font-size:9px}.one .label{font-size:13px}#railgroup button{padding:4px}#info{padding:10px}.flag{font-size:9px}#info .line{gap:5px}header .tab:first-child{width:100%;justify-content:flex-start}.sim{margin-left:auto}}
-#chooser{position:absolute;left:1cqw;top:1cqw;z-index:3;max-height:calc(100% - 2cqw);display:flex;flex-direction:column;width:clamp(145px,21cqw,246px);background:#0a131df5;border:1px solid #536575;box-shadow:0 7px 25px #02080d55;border-radius:5px;overflow:hidden}
-#fold{flex:none;color:#dcfff2;display:flex;align-items:center;justify-content:space-between;border:0;border-radius:0;background:#223544;font-size:clamp(12px,1.35cqw,16px);font-weight:600;padding:.65cqw .95cqw}
-#fold span{color:#9ad7c4;font-size:12px}#chooser.folded{width:auto}#chooser.folded #fold{gap:9px}#options{overflow:auto;scrollbar-width:thin;scrollbar-color:#4a6577 #15212d;padding:.35cqw 0 .55cqw}#options button{display:flex;align-items:center;width:100%;padding:.44cqw .75cqw;gap:.75cqw;text-align:left;border-radius:0;border:0;background:transparent;color:#dbe5e9;font-size:clamp(12px,1.28cqw,17px)}#options b{font:500 clamp(10px,1.11cqw,14px) Consolas,monospace;color:#8296a7}#options button[aria-pressed="true"]{color:#adffe4;background:#1f4542;box-shadow:inset 3px 0 #92f3d4}#options button[aria-pressed="true"] b{color:#92f3d4}#options button[aria-pressed="true"]:after{content:'●';margin-left:auto;font-size:.68em}#options button:hover{background:#345060}#options button:focus-visible{outline-offset:-2px}#options h2{color:#91a6b6;font-size:clamp(10px,1.05cqw,13px);margin:.4cqw .75cqw .18cqw;line-height:1.4;font-weight:500;display:flex;align-items:center;gap:.8em}#options h2:after{content:"";flex:1;height:1px;background:#394651}
-.one .flag{left:auto;right:1cqw}.one:has(#chooser:not(.folded)) .label{padding-left:max(24cqw,160px)}.one .cell{cursor:default}.one .cell:hover:after{display:none}
-@media(max-width:600px){.one:has(#chooser:not(.folded)) .label i{display:none}#options button{padding:5px 8px}#options h2{margin:4px 8px}#fold{padding:5px 8px}}
-</style><main>
-<header><div class="tab"><button id="switch" title="开关面板">F8</button><h1>渲染缓冲</h1><span class="sim">设计示意 · 模拟数据</span></div>
-<div class="tab"><button id="grid">4×4 总览</button><button id="rail">右侧悬浮</button><button id="solo">全屏单项</button><button id="back">返回</button></div></header>
-<div id="frame"></div>
-<nav id="railgroup" hidden><small>侧栏分组</small><button>几何</button><button>材质</button><button>光照</button></nav>
-<div id="info"><div class="line"><strong id="title"></strong><div id="pick"><label class="sub" for="distance">示例机位</label><select id="distance"><option value="0">近景 · 18 m</option><option value="1" selected>中景 · 64 m</option><option value="2">远景 · 145 m</option></select></div></div><p id="hint"></p></div>
-<footer><span>F8 开关　·　M 收放菜单　·　← → 切换　·　Esc 返回</span><button id="reset">重置示意</button></footer>
-</main><script>
-const $=s=>document.getElementById(s);
-let cam=1,mode='grid',group=0,focus=0,open=true,lastItem=1,expanded=true;
-let names=['最终画面','Mesh LOD','HLOD 代理','植被 LOD','线性深度','基础色','世界法线','粗糙度','着色模型','间接漫反射','反射贡献','GI 探针','阴影'];
-const data=()=>['湖畔站 · 机位 0'+(cam+1),['18 m · LOD 0','64 m · LOD 1','145 m · Proxy'][cam],['110–114m','110–114m','C07 · 145m'][cam],['LOD 0','LOD 2','Billboard'][cam],'0 – 200 m','Base Color','Normal WS','Roughness','Shading Model','Diffuse GI','Specular','Probe Grid','Shadow'];
-function hints(){return ['以湖畔建筑群为例。切换机位查看换模、代理接管和植被替身。中间是最终画面，点击任意小图检查同一机位。',[
-'建筑主体距离 18 m，LOD 0，主视图 12,000 个三角形。示意规则为 40 m 进入下一级。',
-'建筑主体距离 64 m，LOD 1，主视图 6,000 个三角形。示例阈值为 40 m 和 90 m，实测要同时显示屏占比与触发依据。',
-'建筑群已由 C07 代理接管。源网格当前不绘制，面数按整个代理簇统计。'][cam],
-'示例簇 C07　·　远离时 110–114 m 过渡，靠近时 106–102 m 还原。'+(cam===2?'代理提交 800 个三角形。':'当前显示源对象，黄色虚线标示簇范围。'),
-['近处松树使用 LOD 0。主视图与阴影 LOD 分别记录。','中景林带使用 LOD 2，前景松树单独着色。示例淡出区间 85–95 m。','远景林带切换为平面替身，超出草丛剔除距离。'][cam],
-'按视空间 Z 显示近亮远暗。轴向深度与到对象参考点的距离分开，天空显示为无效值。','去除直接光、阴影和反射后的基础色示意。核查植被色差与材质纹理。','方向映射到 RGB。观察屋顶折面、墙面接缝和树叶法线。','黑色更光滑，白色更粗糙。对照湖面、屋顶和玻璃的反射贡献。','青色为常规受光，绿色为植被，紫色为水面。质量等级与着色模型分开。','只看间接漫反射的示意。重点检查屋檐下、背光墙面与树冠底部。AO、直接光及自发光应能独立查看。','高亮部分表示镜面反射贡献。实机应另看屏幕追踪、场景追踪、环境回退和未命中状态。','球形标记为世界空间探针示意。蓝色为冷色入射，暖黄为反弹光，红圈表示无效探针。屏幕探针需单独切换。','查看阴影遮蔽范围。应能继续查看投射物、级联与缓存更新状态。']}
+:root{
+  color-scheme: dark;
+  --ink:#edf5fa; --dim:#a9bdcb; --signal:#8cf1d1; --gold:#ffdf8e;
+  --line:#354a5b; --bar:#0b151ff7; --badge:#0b151feb;
+  --barH:clamp(42px,5.7vh,68px); --footH:clamp(36px,4.8vh,60px);
+  --gap:clamp(4px,.7vh,10px); --text:clamp(12px,1.7vh,18px);
+  font:var(--text)/1.4 "Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;
+  color:var(--ink); background:#08121b
+}
+*{box-sizing:border-box}
+body,h1,h2,p{margin:0}
+[hidden]{display:none!important}
+body{overflow:hidden}
+button,select{
+  background:#162532;color:var(--ink);border:1px solid var(--line);border-radius:4px;
+  font:inherit;padding:.38em .8em;cursor:pointer;white-space:nowrap;display:inline-flex;
+  align-items:center;justify-content:center;gap:.48em
+}
+button:hover,select:hover{border-color:var(--signal);background:#213944}
+:focus-visible{outline:2px solid var(--gold);outline-offset:-2px}
+button[aria-pressed=true],#switch,#reopen{color:var(--signal);border-color:#448d80;background:#133632}
+svg{width:1.1em;height:1.1em;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round}
+kbd,.num,.metric,#count,#switch,#reopen{font-family:Consolas,monospace;font-variant-numeric:tabular-nums}
+kbd{font-size:.94em;display:inline-block;border:1px solid #4a6171;color:#d9e5ed;padding:0 .34em;border-radius:3px}
+#game,#scene,#panel,#frame,.sheet{position:absolute;inset:0;width:100%;height:100%}
+#game{overflow:hidden}
+#scene{display:block}
+#panel{pointer-events:none}
+#panel header,#panel footer{pointer-events:auto}
+#reticle{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:white;filter:drop-shadow(0 1px 2px #07141c);width:26px;height:26px}
+header,footer,.tools,.source,nav,.actions,label{display:flex;align-items:center;gap:.6em}
+header,footer{background:var(--bar);position:absolute;left:0;right:0;padding:0 1em;justify-content:space-between;z-index:4}
+header{top:0;height:var(--barH);border-bottom:1px solid #334956}
+footer{bottom:0;height:var(--footH);border-top:1px solid #334956;color:var(--dim);font-size:.92em}
+#switch,#reopen{font-size:1.08em;font-weight:bold;letter-spacing:.05em}
+#reopen{position:absolute;left:1em;top:.8em;opacity:.86}
+h1{font-size:1.2em;white-space:nowrap;letter-spacing:.045em}
+.source{color:var(--gold);font-size:.95em;white-space:nowrap;margin-left:.48em;padding-left:1em;border-left:1px solid var(--line)}
+.source::before{content:"";width:6px;height:6px;background:currentColor;border-radius:50%}
+#count{color:var(--signal);white-space:nowrap}
+#frame{height:auto;top:var(--barH);bottom:var(--footH)}
+#frame button{pointer-events:auto}
+#frame.grid,.stack{display:grid;grid-template-rows:repeat(4,minmax(0,1fr));gap:var(--gap);padding:var(--gap)}
+#frame.grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+.slot{display:grid;grid-auto-rows:minmax(0,1fr);gap:3px;min-width:0}
+.tile{position:relative;display:block;width:100%;height:100%;padding:0;overflow:hidden;
+  background:#09131de8;border:1px solid #4b6674;border-radius:4px;box-shadow:0 2px 8px #0004}
+.tile:hover,.tile:focus-visible{border-color:var(--signal);box-shadow:inset 0 0 0 1px var(--signal)}
+.tile canvas,#detail canvas{display:block;width:100%;height:100%;object-fit:contain}
+.tag{position:absolute;inset:auto 0 0;display:flex;align-items:center;gap:.5em;background:#07111be8;
+  font-weight:600;padding:.32em .66em;font-size:.97em}
+.num{font-weight:700;color:var(--gold);font-size:.96em}
+.meta .num,.missing .num{margin-right:.6em}
+.metric{margin-left:auto;color:var(--signal);font-size:.93em;font-weight:400}
+.absent .metric{color:var(--dim);font-family:inherit}
+.grid .absent{width:auto;max-width:100%;height:auto;place-self:center;background:var(--badge);border-color:#516370}
+.absent .tag{gap:.55em}
+.absent .metric{margin-left:1em}
+.grid .absent .tag{position:static;background:none;padding:.5em .85em}
+.grid .left .absent{justify-self:start}
+.grid .right .absent{justify-self:end}
+.grid .top .absent{align-self:start}
+.grid .bottom .absent{align-self:end}
+.slot.split .tag{font-size:.91em;padding:.18em .6em}
+.compact .tile:not(.absent) .tag{right:auto;bottom:auto;top:0;padding:.2em .45em;background:#08121bd9}
+.compact .tile:not(.absent) .metric{display:none}
+.stack{background:#07121be8;position:absolute;right:0;top:0;bottom:0;width:min(25%,(100vh - var(--barH) - var(--footH)) / 2)}
+.stack .absent{color:var(--dim);background:#0c1821}
+.stack .absent .tag{inset:0;justify-content:center;background:none}
+#groups{position:absolute;right:calc(min(25%,(100vh - var(--barH) - var(--footH)) / 2) + var(--gap));top:var(--gap);
+  padding:4px;background:var(--badge);border:1px solid var(--line);border-radius:5px;gap:3px}
+#groups button{padding:.38em .75em}
+#detail{position:absolute;inset:0;background:#050e16;display:grid;place-items:center}
+#detail .meta{position:absolute;right:1em;bottom:1em;background:var(--badge);border-left:3px solid var(--signal);
+  padding:.7em 1em;max-width:calc(100% - 19rem)}
+.meta h2,.missing h2{font-size:1.16em}
+.meta p,.missing p{color:var(--dim);margin-top:.24em}
+.missing{padding:2em;text-align:center;margin-left:10em}
+.missing h2{color:var(--gold)}
+#chooser{position:absolute;left:var(--gap);top:var(--gap);max-height:calc(100% - 2 * var(--gap));
+  border:1px solid #456070;background:var(--badge);border-radius:5px;display:flex;
+  flex-direction:column;width:16em;box-shadow:0 5px 18px #0003;pointer-events:auto}
+#chooser.folded{width:auto}
+#fold{justify-content:space-between;padding:.6em 1em;border:none;font-weight:bold}
+#fold span:last-child{color:var(--signal);font-size:.9em}
+#options{overflow-y:auto;padding:.36em;scrollbar-width:thin}
+#options h2{font-size:.81em;padding:.75em .8em .4em;color:var(--dim);letter-spacing:.09em}
+#options button{display:flex;justify-content:flex-start;width:100%;padding:.34em .8em;gap:.78em}
+#options button:not(:hover):not([aria-pressed=true]){background:none;border-color:transparent}
+#options .num{min-width:2.1em}
+#options .dot{margin-left:auto;width:6px;height:6px;background:#4a5b6b;border-radius:50%}
+#options .dot.on{background:var(--signal)}
+.actions{gap:1em;white-space:nowrap}
+select{padding:.2em .35em;font-size:1em}
+#reset{padding:.24em .6em}
+@media(max-width:1100px){.extra,.metric.optional{display:none}.tag{font-size:.91em}}
+@media(max-width:880px),(max-height:600px){
+  :root{--text:12px;--barH:38px;--footH:34px;--gap:4px}
+  header,footer{padding:0 7px}.source{margin-left:0;padding-left:.5em}
+  header nav{gap:4px}button{padding:.3em .54em}
+  .tile .metric,.short,.tools label span{display:none}
+  .absent .metric{display:inline;font-size:.86em;margin-left:.2em}
+  .grid .absent .tag{padding:.33em .5em}
+  #options button{padding:.22em .6em}
+}
+@media(max-width:680px){
+  .tools,.actions,nav{gap:3px}.source{font-size:10px}.source::before,nav svg,.short,#count,.wide,header h1{display:none}
+  .grid .absent .tag,.stack .absent .tag,.tag{gap:3px;padding:3px;font-size:10px}
+  .grid .absent .metric,.stack .absent .metric{display:none}
+  .tile .tag{justify-content:center}
+  .stack{width:25%}#groups{right:calc(25% + var(--gap))}
+  #chooser{width:12em}#detail .meta{max-width:calc(100% - 14rem);font-size:.9em}
+  .missing{margin-left:12em;padding:.5em}
+}
+@media(max-width:460px){
+  .source{border:0;padding:0}.num{font-size:10px}
+  header nav button{padding:.33em}.slot .tag{flex-direction:column;font-size:10px}
+  .tools,.actions{gap:4px}.actions .narrow{display:none}
+  .tile .tag{background:#05121be0}.tile:not(.absent) .tag{inset:auto 0 0}
+  .stack .absent .tag{inset:0}.slot.split .tag{font-size:10px}
+}
+</style>
+</head>
+<body>
+<main id="game" aria-label="湖畔站模拟场景">
+  <canvas id="scene"></canvas>
+  <svg id="reticle" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 2v6m0 10v6M2 13h6m10 0h6"/><circle cx="13" cy="13" r="1"/></svg>
+</main>
+<div id="panel">
+  <header>
+    <div class="tools">
+      <button id="switch" aria-label="F8 收起面板">F8</button>
+      <h1>渲染缓冲</h1><span class="source">模拟数据<span class="extra"> · 湖畔站</span></span>
+    </div>
+    <nav aria-label="布局">
+      <button id="grid" title="1 总览"><svg viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="2"/><path d="M1 8h14M8 1v14"/></svg><span><span class="wide">4×4 </span>总览</span></button>
+      <button id="rail" title="2 侧栏"><svg viewBox="0 0 16 16"><rect x="1" y="1" width="14" height="14" rx="2"/><path d="M10 1v14m0-7h5"/></svg><span><span class="wide">右侧</span>悬浮</span></button>
+      <button id="solo" title="3 单项"><svg viewBox="0 0 16 16"><path d="M1 6V1h5m4 0h5v5m0 4v5h-5m-4 0H1v-5"/></svg><span><span class="wide">全屏</span>单项</span></button>
+      <button id="back"></button>
+    </nav>
+  </header>
+  <section id="frame" aria-label="缓冲预览"></section>
+  <footer>
+    <div class="actions">
+      <span class="wide"><kbd>Alt</kbd> + 点击检查<span class="extra">　原型可直接点击</span></span>
+      <span class="short"><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> 布局</span>
+      <span class="narrow"><kbd>←</kbd> <kbd>→</kbd> 通道</span>
+      <span id="help"></span>
+    </div>
+    <div class="tools">
+      <span id="count" aria-live="polite"></span>
+      <label><span>机位</span><select id="distance" aria-label="示例机位"><option>近景</option><option selected>中景</option><option>远景</option></select></label>
+      <label><span>示意</span><select id="feed" aria-label="模拟数据状态">
+        <option value="five">五路</option><option value="depth">仅深度</option><option value="all">全部</option>
+        <option value="none">未输出</option><option value="lost">断开</option>
+      </select></label>
+      <button id="reset">重置</button>
+    </div>
+  </footer>
+</div>
+<button id="reopen" hidden>F8 打开</button>
+<script>
+'use strict';
+const $ = s => document.getElementById(s);
+const groups = [[1,2,3,4],[5,6,13,7,8],[9,10,11,12]];
+const order = groups.flat();
+const groupLabels = ['几何','材质','光照'];
+const names = ['湖畔站','Mesh LOD','HLOD 代理','植被 LOD','线性深度','基础色',
+               '几何法线','粗糙度','着色模型','间接漫反射','反射贡献','GI 探针','阴影','着色法线'];
+const number = id => ({6:'06A',13:'06B'})[id] || String(id).padStart(2,'0');
+const label = id => '<span class="num">'+number(id)+'</span>'+names[id];
+const units = ['','','','','0–200 m','RGB','XYZ','0–1','ID','GI','RGB','Probe','Mask','XYZ'];
+const explanations = [
+  '', '主视图网格按细节级别分色。切换机位观察屋顶与窗框的简化。',
+  '虚线标记建筑簇范围。远景用简化模型代替整组建筑。',
+  '树木按层级分色。对比不同机位的近景植被与远处林带。',
+  '视空间 Z · 0–200 m · 近亮远暗，天空无效。',
+  '光照前的表面颜色。对比木墙、树冠和屋顶。',
+  '世界空间 XYZ 映射到 RGB。观察屋顶折面与墙面方向。',
+  '感知粗糙度 · 黑色光滑，白色粗糙。',
+  '青色为常规表面，绿色为植被，紫色为水面。',
+  '间接漫反射贡献。观察屋檐、树冠和背光墙面。',
+  '镜面反射贡献。对照湖面、粗糙度和法线。',
+  '世界空间探针示意。蓝色和金色区分色温，红圈标记无效探针。',
+  '对比亮部和投影区域。阴影与环境遮蔽分开显示。',
+  '世界空间 XYZ 映射到 RGB。对比 06A，观察水面涟漪和材质扰动。'
+];
+const defaults = () => ({visible:true,mode:'grid',origin:'grid',channel:4,group:0,expanded:true,feed:'five'});
+let state = defaults(), cam = 1;
+
 function paint(c,id){
-const g=c.getContext('2d');g.scale(c.width/640,c.height/360);
+const shading=id===13;
+if(shading) id=6;
+const g=c.getContext('2d');
+const scale=Math.max(c.width/640,c.height/360);
+g.translate((c.width-640*scale)/2,(c.height-360*scale)*.51);
+g.scale(scale,scale);
 const flat=['#8bc1da','#17212b','#1d2734','#101d28','#090f16','#242934','#242734','#0c1119','#181e27','#0d172a','#060b15','#233043','#cfd3db'];
 const cat=(a)=>a[id]||'#202632';
 function rect(x,y,w,h,color){g.fillStyle=color;g.fillRect(x,y,w,h)}
@@ -51,8 +222,8 @@ poly([0,95,85,135,144,102,245,149,310,125,407,130,442,148,540,101,600,119,640,10
 const pine=(x,y,s,level)=>{
  g.save();g.translate(x,y);g.scale(s,s);
  let col=level===0?'#6ae490':level===1?'#f5d074':level===2?'#ec9167':'#a78ade';
- let body=cat([['#1b4a45','#306158','#406e63','#486f69'][level],'#384f62','#273447',col,depth([221,140,83,48][level]),'#568544','#71c99c','#cacaca','#75e37a','#1b3741','#0b141f','#1e3942','#6f7981']);
- let side=cat([['#2d7155','#4a8760','#719864','#6b9375'][level],'#324051','#273447',col,body,'#679047','#bf9bfa','#cfcfcf','#75e37a','#454b3d','#0c1520','#374f4a','#e5e8e0']);
+ let body=cat([['#1b4a45','#306158','#406e63','#486f69'][level],'#384f62','#273447',col,depth([221,140,83,48][level]),'#568544',shading?'#98d6ff':'#71c99c','#cacaca','#75e37a','#1b3741','#0b141f','#1e3942','#6f7981']);
+ let side=cat([['#2d7155','#4a8760','#719864','#6b9375'][level],'#324051','#273447',col,body,'#679047',shading?'#557dce':'#bf9bfa','#cfcfcf','#75e37a','#454b3d','#0c1520','#374f4a','#e5e8e0']);
  rect(-2,-33,4,33,id===0?'#5a4c3c':body);
  if(level===3&&cam===2){poly([-30,-6,0,-112,27,-6],body)}
  else for(let k=0;k<4;k++){const b=-7-19*k,w=31-5*k,h=47;
@@ -62,6 +233,8 @@ const pine=(x,y,s,level)=>{
 };
 const fac=[1.27,1,.64][cam],proxy=cam===2;
 function shore(){
+ // Keep geometry stable across colour, reflections and all diagnostic planes.
+ seed=941;
  for(let i=0;i<54;i++)pine(rnd()*660-9,186+rnd()*14,.23+rnd()*.47,3);
  poly([0,188,135,174,337,198,598,175,640,192,640,236,0,236],shade('49685a 354552 36444b 202b34 676767 6d7442 7eeeff c6c6c6 39c9cf 30332a 101722 314936 787d81'));
  for(let i=0;i<18;i++){const x=i<9?rnd()*226:424+rnd()*213;pine(x,202+rnd()*20,.52+rnd()*.86,cam===2?3:cam===1?2:1)}
@@ -93,6 +266,7 @@ if(id===0||id===10){
  g.save();g.beginPath();g.rect(0,224,640,136);g.clip();g.translate(0,224*1.86);g.scale(1,-.86);g.globalAlpha=id===0?.53:.92;shore();restore();
  for(let i=0;i<175;i++){dim(rnd()*.35);rect(rnd()*640,225+rnd()*135,3+rnd()*42,1+rnd()*1.7,i%2?'#a9dfdb':'#113346');restore()}
 }
+seed=208;
 const bank=shade('293f39 26313c 192534 273430 eeeeee 485536 84cfaa dbdbdb 61cd84 132023 07090e 263831 555c68');
 poly([0,207,60,218,83,248,182,262,124,275,0,294],bank);poly([640,170,572,202,529,250,462,261,524,278,640,293],bank);
 poly([0,242,184,307,235,333,415,340,534,304,640,279,640,360,0,360],bank);
@@ -103,66 +277,189 @@ if(id===11){
  if(l===1&&i===4){circle(x,y,12,'#49273c','#ff6469');g.fillStyle='#ffb898';g.font='bold 15px Arial';g.fillText('!',x-2,y+5);continue}
  let v=g.createRadialGradient(x-4,y-5,1,x,y,13);v.addColorStop(0,'#fff6c7');v.addColorStop(.5,i>2&&i<6?'#ffc579':'#69dfed');v.addColorStop(1,'#263752');circle(x,y,12,v,'#b1ddd9')}
 }
+  if (shading) {
+    // Add local variation to the material preview, leaving geometric normals flat.
+    g.save();
+    g.globalCompositeOperation='soft-light';
+    for(let i=0;i<380;i++){
+      let x=rnd()*640, y=226+rnd()*127;
+      if(x<Math.max(0,(y-233)*2)||x>640-Math.max(0,(y-221)*2)) continue;
+      g.fillStyle=i%2?'#283bda':'#f477ff';
+      g.globalAlpha=.58;
+      g.fillRect(x,y,4+rnd()*31,.4+rnd()*1.3);
+    }
+    g.restore();
+  }
+  if (id===0) {
+    const sky=g.createRadialGradient(460,69,20,460,69,177);
+    sky.addColorStop(0,'#fff1ae99'); sky.addColorStop(1,'#ffd09000');
+    rect(0,0,640,245,sky);
+    const falloff=g.createRadialGradient(320,149,95,320,149,367);
+    falloff.addColorStop(0,'#06152500');falloff.addColorStop(1,'#03162fc9');
+    rect(0,0,640,360,falloff);
+  }
 }
-function switchItem(id,preserveFocus=false){
- const pane=$('options'),y=pane?pane.scrollTop:0;
- focus=id;lastItem=id;open=true;render();
- if($('options')){
-    $('options').scrollTop=y;
-    let active=$('options').querySelector('[aria-pressed="true"]');
-    if(preserveFocus)active.focus({preventScroll:true});
-    let rect=active.getBoundingClientRect(),area=$('options').getBoundingClientRect();
-    if(rect.bottom>area.bottom)$('options').scrollTop+=rect.bottom-area.bottom+6;
-    if(rect.top<area.top)$('options').scrollTop+=rect.top-area.top-6;
- }
+
+function available(){
+  if(state.feed==='all') return order;
+  if(state.feed==='five') return [4,5,6,13,7];
+  if(state.feed==='depth') return [4];
+  return [];
 }
-function foldMenu(){
- const keyboard=document.activeElement?.closest('#chooser');expanded=!expanded;switchItem(focus);
- if(keyboard)$('fold').focus({preventScroll:true})
+const reason=()=>state.feed==='lost'?'已断开':'未输出';
+const frame=$('frame');
+function element(parent, tag, cls, text){
+  const el=document.createElement(tag);
+  el.className=cls;
+  if(text!==undefined) el.textContent=text;
+  parent.appendChild(el);
+  return el;
 }
-function addMenu(box){
- const side=document.createElement('aside');side.id='chooser';side.setAttribute('aria-label','选择缓冲');if(!expanded)side.classList.add('folded');
- const fold=document.createElement('button');fold.id='fold';fold.innerHTML=expanded?'缓冲列表<span>‹ 收起</span>':'☰ 缓冲<span>展开</span>';fold.setAttribute('aria-expanded',expanded);fold.onclick=foldMenu;side.appendChild(fold);
- if(expanded){
- const list=document.createElement('div');list.id='options';
- for(let i=1;i<=12;i++){
- if((i-1)%4===0){let h=document.createElement('h2');h.textContent=['几何与植被','G-Buffer 与材质','光照与反射'][(i-1)/4];list.appendChild(h)}
- let b=document.createElement('button');b.innerHTML='<b>'+String(i).padStart(2,'0')+'</b>'+names[i];b.setAttribute('aria-pressed',focus===i);b.onclick=ev=>switchItem(i,ev.detail===0);list.appendChild(b)}
- side.appendChild(list)}
- box.appendChild(side);
+function control(parent,cls,title,action){
+  const btn=element(parent,'button',cls);
+  btn.setAttribute('aria-label',title);
+  btn.title=title;
+  btn.onclick=action;
+  return btn;
+}
+function draw(canvas,id,limit){
+  // All planes use the same camera aspect, independent of their layout slot.
+  const scale=Math.min(devicePixelRatio||1,limit/innerWidth);
+  canvas.width=Math.round(innerWidth*scale);
+  canvas.height=Math.round(innerHeight*scale);
+  paint(canvas,id);
+}
+function background(){draw($('scene'),0,4096)}
+function slot(parent,channel){
+  const row=channel<=4?1:channel<=6?2:channel<=8?3:4;
+  const col=channel<=4?channel:channel>=9?channel-8:channel%2?1:4;
+  const split=channel===6;
+  const box=element(parent,'div','slot'+(split?' split':''));
+  if(state.mode==='grid'){
+    box.style.gridArea=row+' / '+col;
+    box.classList.add(col===1?'left':col===4?'right':'middle',row===1?'top':row===4?'bottom':'side');
+  }
+  for (const id of split?[6,13]:[channel]){
+    const ok=available().includes(id);
+    const btn=control(box,'tile'+(ok?'':' absent'),number(id)+' '+names[id]+(ok?'':' · '+reason()),()=>openChannel(id));
+    btn.dataset.channel=id;
+    if(ok) draw(element(btn,'canvas',''),id,960);
+    const tag=element(btn,'span','tag');
+    tag.innerHTML=label(id);
+    element(tag,'span','metric'+(ok?' optional':''),ok?units[id]||'示意':reason());
+  }
+}
+function showGrid(){
+  for(let i=1;i<=12;i++) slot(frame,i);
+}
+function showRail(){
+  const list=element(frame,'div','stack');
+  for(let i=1;i<=4;i++) slot(list,4*state.group+i);
+  const nav=element(frame,'nav','');
+  nav.id='groups';
+  nav.setAttribute('aria-label','侧栏分组');
+  groupLabels.forEach((name,i)=>{
+    const btn=control(nav,'',name,()=>changeGroup(i));
+    btn.textContent=name;
+    btn.setAttribute('aria-pressed',i===state.group);
+  });
+}
+function showSingle(){
+  const id=state.channel;
+  const detail=element(frame,'div','');
+  detail.id='detail';
+  const ok=available().includes(id);
+  if(ok) draw(element(detail,'canvas',''),id,4096);
+  const desc=element(detail,'div',ok?'meta':'missing');
+  element(desc,'h2','').innerHTML=label(id)+'　'+(ok?'示意':reason());
+  element(desc,'p','',ok?explanations[id]:state.feed==='lost'?'等待数据恢复。':'当前示意未提供该通道。');
+  const menu=element(frame,'aside',state.expanded?'':'folded');
+  menu.id='chooser';
+  const fold=control(menu,'',state.expanded?'收起菜单':'展开菜单',foldMenu);
+  fold.id='fold';
+  fold.setAttribute('aria-expanded',state.expanded);
+  fold.innerHTML=state.expanded?'<span>缓冲列表</span><span>‹ 收起　M</span>':'<span>展开　M ›</span>';
+  if(!state.expanded)return;
+  const options=element(menu,'div','');
+  options.id='options';
+  groups.forEach((items,i)=>{
+    element(options,'h2','',['几何与植被','G-Buffer 与材质','光照与反射'][i]);
+    for(const n of items){
+      const btn=control(options,'',number(n)+' '+names[n],()=>openChannel(n));
+      btn.dataset.channel=n;
+      btn.setAttribute('aria-pressed',n===id);
+      btn.innerHTML=label(n);
+      element(btn,'span','dot'+(available().includes(n)?' on':''));
+    }
+  });
+  const active=options.querySelector('[aria-pressed="true"]');
+  options.scrollTop=Math.max(0,active.offsetTop-options.clientHeight*.56);
 }
 function render(){
- let box=$('frame');box.replaceChildren();box.className=!open?'off':focus?'one':mode;
- $('switch').setAttribute('aria-pressed',open);$('switch').setAttribute('aria-label',open?'F8 隐藏面板':'F8 显示面板');
- $('grid').setAttribute('aria-pressed',open&&!focus&&mode==='grid');$('rail').setAttribute('aria-pressed',open&&!focus&&mode==='rail');
- $('solo').setAttribute('aria-pressed',open&&!!focus);$('back').disabled=!open||!focus;$('railgroup').hidden=!open||!!focus||mode!=='rail';$('distance').value=cam;
- const tile=(id,parent,center=false)=>{
-  let button=document.createElement(id&&!focus?'button':'div');button.className='cell'+(center?' center':'');
-  const canvas=document.createElement('canvas');canvas.width=center||focus?1280:640;canvas.height=canvas.width*9/16;paint(canvas,id);button.appendChild(canvas);
-  if(open){let s=document.createElement('span');s.className='label';s.innerHTML=names[id]+'<i>'+data()[id]+'</i>';button.appendChild(s)}
-  if(id>0&&id<=3&&!focus){
- let a=document.createElement('span');a.className='metric';a.textContent=[null,['18 m / LOD 0','64 m / LOD 1','145 m / Proxy'][cam],cam===2?'C07 / 145 m':'110 – 114 m',['LOD 0','LOD 2','Billboard'][cam]][id];squash(button);button.appendChild(a)
- }
- function squash(el){el.querySelector('i').textContent=id===1?['12k','6k','800'][cam]:id===2?(cam===2?'Proxy':'Source'):'Pine'}
- if(id){button.setAttribute('aria-label',names[id]);if(!focus)button.onclick=()=>{expanded=true;switchItem(id)}}
-  if(center&&open){let k=document.createElement('span');k.className='ret';button.appendChild(k)}
-  parent.appendChild(button);
- }
- if(!open)tile(0,box);else if(focus)tile(focus,box);
- else if(mode==='grid'){tile(0,box,true);for(let i=1;i<=12;i++)tile(i,box)}
- else{tile(0,box,true);let right=document.createElement('nav');box.appendChild(right);for(let i=1;i<=4;i++)tile(group*4+i,right)}
- if(open&&focus)addMenu(box);if(focus||!open){let flag=document.createElement('div');flag.className='flag';flag.textContent=open?'单项预览   /   '+focus+' / 12':'面板已隐藏  ·  F8 打开';box.appendChild(flag)}
- Array.from($('railgroup').querySelectorAll('button')).forEach((b,i)=>{b.setAttribute('aria-pressed',group===i);b.onclick=()=>{group=i;render()}});
- $('title').textContent=open?(focus?names[focus]+'  /  '+data()[focus]:mode==='grid'?'常用缓冲 · 12 项':'侧栏 · '+['几何','材质','光照'][group]):'场景预览';
- $('hint').textContent=!open?'面板已收起。点击上方 F8 可再次打开。本示意仅演示界面与虚构场景。':focus?hints()[focus]:mode==='grid'?hints()[0]:'保留大部分游戏视野。在下方切换组别，点击右侧缩略图放大，按 Esc 返回原分组。';
+  const {visible,mode}=state;
+  $('panel').hidden=!visible;
+  $('reopen').hidden=visible;
+  frame.replaceChildren();
+  if(!visible) return;
+  frame.className=mode;
+  $('panel').classList.toggle('compact',innerHeight<690);
+  for(const id of ['grid','rail','solo'])
+    $(id).setAttribute('aria-pressed',mode===(id==='solo'?'single':id));
+  $('back').innerHTML='<span class="wide">Esc</span>'+(mode==='single'?'返回':'关闭');
+  $('help').innerHTML=mode==='single'?'<kbd>M</kbd> 菜单':mode==='rail'?'<kbd>G B L</kbd> 分组':'';
+  $('count').textContent='诊断视图 '+available().length+' / '+order.length;
+  $('distance').selectedIndex=cam;
+  $('feed').value=state.feed;
+  if(mode==='grid') showGrid();
+  else if(mode==='rail') showRail();
+  else showSingle();
 }
-$('solo').onclick=()=>{expanded=true;switchItem(lastItem)};
-$('switch').onclick=()=>{open=!open;if(open&&focus)switchItem(lastItem);else render()};$('back').onclick=()=>{focus=0;render()};$('reset').onclick=()=>{open=true;mode='grid';focus=0;cam=1;group=0;lastItem=1;expanded=true;render()};$('distance').onchange=e=>{cam=+e.target.value;if(open&&focus)switchItem(lastItem);else render()};
-for(let m of ['grid','rail'])$(m).onclick=()=>{focus=0;open=true;mode=m;render()};
-addEventListener('keydown',e=>{if(e.repeat)return;if(e.key==='F8'){e.preventDefault();$('switch').click();return}
- if(!open||e.target.tagName==='SELECT')return;
- if(e.key.toLowerCase()==='m'&&focus&&!e.altKey&&!e.ctrlKey&&!e.metaKey){foldMenu();return}
- if(e.key==='Escape'){if(focus)$('back').click();else $('switch').click()}
- if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();switchItem(focus?1+(focus-1+(e.key==='ArrowLeft'?11:1))%12:(e.key==='ArrowLeft'?12:1),!!document.activeElement?.closest('#options'))}
-});render();
-</script></html>
+function toggle(){state.visible=!state.visible; render()}
+function layout(mode){state.mode=state.origin=mode; render()}
+function changeGroup(group){state.group=group; layout('rail')}
+function openChannel(id){
+  if(state.mode!=='single'){
+    state.origin=state.mode;
+    state.expanded=true;
+  }
+  state.mode='single';
+  state.channel=id;
+  render();
+}
+function step(direction){
+  const items=state.mode==='rail'?groups[state.group]:order;
+  if(state.mode!=='single') return openChannel(items[direction>0?0:items.length-1]);
+  openChannel(items[(items.indexOf(state.channel)+direction+items.length)%items.length]);
+}
+function back(){state.mode==='single'?layout(state.origin):toggle()}
+function foldMenu(){if(state.mode==='single'){state.expanded=!state.expanded; render()}}
+$('grid').onclick=()=>layout('grid');
+$('rail').onclick=()=>layout('rail');
+$('solo').onclick=()=>openChannel(state.channel);
+$('back').onclick=back;
+$('switch').onclick=$('reopen').onclick=toggle;
+$('distance').onchange=e=>{cam=e.target.selectedIndex;e.target.blur();background();render()};
+$('feed').onchange=e=>{state.feed=e.target.value;e.target.blur();render()};
+$('reset').onclick=()=>{state=defaults();cam=1;background();render()};
+const hotkeys={
+  '1':()=>layout('grid'),'2':()=>layout('rail'),'3':()=>openChannel(state.channel),
+  g:()=>changeGroup(0),b:()=>changeGroup(1),l:()=>changeGroup(2),
+  arrowleft:()=>step(-1),arrowright:()=>step(1),m:foldMenu,escape:back
+};
+addEventListener('keydown',e=>{
+  if(e.repeat||e.ctrlKey||e.metaKey||e.altKey)return;
+  if(e.key==='F8'){e.preventDefault();toggle();return}
+  if(!state.visible||e.target.tagName==='SELECT')return;
+  const action=hotkeys[e.key.toLowerCase()];
+  if(action){e.preventDefault();action()}
+});
+let resize;
+addEventListener('resize',()=>{
+  cancelAnimationFrame(resize);
+  resize=requestAnimationFrame(()=>{background();render()});
+});
+background();
+render();
+</script>
+</body>
+</html>
