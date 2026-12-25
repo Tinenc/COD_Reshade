@@ -95,6 +95,255 @@
 
 ---
 
+## 3A. 底层物理源 Buffer 位级解剖（硬件资源全解）
+
+本节按 **IW 9.0 实际 D3D12 资源** 逐一拆解位布局、数值变换、瞬态生命周期与 Addon v3.3 采样压缩策略。全部证据锚定 `COD_RDC_cod_frame5081.rdc`（输出 `3440×1440`，内部 DLSS Quality `2288×960`，半分辨率 `1144×480`，1/4 分辨率 `572×240`）。
+
+| # | 角色名 | DXGI 格式 | 相对分辨率 / 维度 | `frame5081` 实证 (`EID` / `Res`) | 生命周期与拦截点 | 活体压缩策略 (v3.3) | 驱动视图 |
+| :-: | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `VIS_ID_X4` | `R32_UINT` | `1/2 res`, `4x MSAA` | `EID 11065` / `Res 169573` | 瞬态 heap，`on_barrier` | CS `g_csVis` 解包 sample 0 + MSAA 边缘位打包（1 张图喂 5 个视图） | `G1/G2/G3/B3/T3` |
+| 2 | `FLOATZ_1920` | `R16_FLOAT` | `full-res`, `1x`, `mip>=10` | `Res 169514` (`mip=12`) | 帧尾持久，`on_render_technique` | 宽度 ≥1600 时 2× 步进降采样 + 剥离 pitch | `G4` + `G1/G2` 深度锚点 |
+| 3 | `VRS_RATE` | `R8_UINT` | `1/2 res`, `1x`, `arr=1` | `EID 13930` / `Res 169692` | 瞬态 heap，`on_barrier` | 剥离 pitch 原样导出（1 byte/px） | `B2` |
+| 4 | `VBR_QUEUE_ARR3` | `R8_UINT` | `1/2 res`, `1x`, `arr=3` | `EID 13930` / `Res 169696` | 瞬态 heap，`on_barrier` | 拷贝全部 3 层剥离 pitch | `B1` |
+| 5 | `GTAO_BENT_ARR4` | `R32_UINT` | `1/2 res`, `1x`, `arr=4` | `Res 169753` | 瞬态 heap，`on_barrier` | `w>=800` 仅导出 slice 0（**4× 压缩**） | `L4` / 参考 `06B` |
+| 6 | `SUNVIS_ARR4` | `R11G11B10_FLOAT` | `1/2 res`, `1x`, `arr=4` | `Res 169779` | 瞬态 heap，`on_barrier` | 最早 `barrier_order` 锁定 + `w>=800` 仅 slice 0 | `L3` / `L2` 背景 |
+| 7 | `MAT_RT0` | `R11G11B10_FLOAT` | `1/2 res`, `4x MSAA` | `Res 169802` | 双 MRT 主不透明 RT0 | v3.3 仅记句柄用于判别 `FORWARD_X4`，**不回读** | 阶段标签锚点 |
+| 8 | `MAT_RT1` | `R11G11B10_FLOAT` | `1/2 res`, `4x MSAA` | `Res 169804` | 瞬态 heap，`on_barrier` + Resolve | Resolve 1x 后回读 | `L1` |
+| 9 | `FORWARD_X4` | `R11G11B10_FLOAT` | `1/2 res`, `4x MSAA` | `EID 24049..27792` / `Res 169943` | 瞬态 heap，`on_barrier` + Resolve | 第二组 MRT 晋升后 Resolve 1x 回读 | `B4` |
+| 10 | `FOG_QUARTER` | `R11G11B10_FLOAT` | `1/4 res`, `1x`, `arr=1` | `EID 20711` / `Res 169834` | 瞬态 heap，`on_barrier` | 原生 `6.25%` 像素量直出 | `T2` |
+| 11 | `VELOCITY_1920` | `R16G16_FLOAT` | `full-res`, `1x`, `arr=1` | `EID 13286` / `Res 169629` | 优先 `on_barrier`（0 命中回退帧尾） | 宽度 ≥1600 时 2× 步进降采样 + 剥离 pitch | `T1` |
+| 12 | `SHADOW_CSM` | `D16_UNORM` | `2048×2048`, `arr>=3` | `EID 7875..` / `Res 169356` | **实机严禁直拷 D16** | 仅 `perf.json` 记录规格与 `shadow_draws` | `L2`（离线 GT） |
+| 13 | `GEOM_NORMAL_X4` | `R16_UINT` | `1/2 res`, `4x MSAA` | `EID 11065` / `Res 169574` | 离线 `.rdc` 校验保留 | v3.3 实机跳过以节省回读带宽 | 离线基准校验 |
+
+> **关键发现（Transient Heap Aliasing）**：`frame5081` 在帧尾 `Present`（`EID 29491`）直接 `save_texture` 时，`169573`（`VIS_ID_X4`）和 `169753`（`GTAO_BENT_ARR4`）的物理显存已被后处理 Pass 覆盖为清屏标记值 `0xc2709c24`。这从根本上决定了瞬态缓冲**必须在 `on_barrier` 的 `RT/UAV → SRV` 转换瞬间拦截**。
+
+### 3A.1 `VIS_ID_X4`（Visibility PrePass RT0 · 32-bit 位级布局）
+
+`EID 11065`（VS `18390` + PS `18392`）写入的 `1/2 res R32_UINT x4` 缓冲是整套诊断的“几何枢纽”。单次回读（`1144×480×4 ≈ 2.1 MB`；`1720×720×4 ≈ 4.95 MB`）同时喂给 `G1 / G2 / G3 / B3 / T3` 五个视图：
+
+```text
+31                        12 11         6   5   4   3     1   0
+┌───────────────────────────┬────────────┬───┬───┬─────────┬───┐
+│        cluster_id         │  prim_id   │ R │ P │ msaa_e  │ V │
+│         (20 bits)         │  (6 bits)  │ 1 │ 1 │ (3 bits)│ 1 │
+└───────────────────────────┴────────────┴───┴───┴─────────┴───┘
+ └──────────── tri_uid = v >> 6 (26 bits) ────┘
+```
+
+- **`bit [0]`（`V` / valid）**：`1` 表示命中有效几何；清屏或被瞬态复写的值（如 `0xc2709c24`）最低位为 `0`。
+- **`bits [3:1]`（`msaa_e` / 无损 MSAA 边缘槽）**：引擎原生 DXIL 恒写入 `000`。Addon v3.3 在独立 Compute Shader `g_csVis` 中加载全部 4 个 MSAA 子样本 `(v0, v1, v2, v3)`，计算去重数量 `uniq ∈ [1, 4]`，无损打包写入 `((min(uniq, 4) - 1) << 1)`（即 `0→1`, `1→2`, `2→3`, `3→4` 个唯一三角形样本），**不丢失任何原始位且零额外带宽**。
+- **`bit [4]`（`P` / `pool_flag`）**：`0` = 主/动态管线池，`1` = 备选/静态代理管线池。
+- **`bit [5]`（`R` / reserved）**：保留位（`0`）。
+- **`bits [11:6]`（`prim_id`）**：Cluster 内部三角形索引（`0..63`）。
+- **`bits [31:12]`（`cluster_id`）**：20-bit `GPCulledSubMesh` / Meshlet 实例索引（单帧最多表达 1,048,576 个可见 Cluster）。
+- **`tri_uid = v >> 6`**：拼接 `cluster_id` + `prim_id` 得到屏幕级 26-bit 全局唯一三角形 ID（在 8×8 tile 内部精确统计唯一可见三角形数）。
+
+### 3A.2 `FLOATZ_1920`（原生米制线性深度金字塔锚点）
+
+- 格式为 `full-res R16_FLOAT mip>=10`（如 `2288×960 mip=12` 或 `3440×1440 mip=12`）。Addon 以它作为**全局分辨率动态锚点**：一旦发现符合条件的 FloatZ 资源，即刷新 `g_fullW / g_fullH` 并动态推导 `half = full/2`、`quarter = full/4`。
+- **分段逆解公式**（单位：英寸 → 米）：
+  ```text
+  valid = isfinite(F) && (-65000.0 < F < 60000.0)
+  z_in  = (F < -1.0) ? 66193.5 / max(681.333 - F, 1e-3)
+                     : max((F + 1.0) / 0.0138, 1e-3)
+  z_m   = z_in * 0.0254
+  ```
+- **固定物理对数显示曲线**（消除转视角自动曝光闪烁）：
+  ```text
+  z_near = 0.15m, z_far = 200.0m, mid_scale = 0.35
+  norm   = log1p(max(z_m - z_near, 0) * mid_scale) / log1p((z_far - z_near) * mid_scale)
+  disp   = valid ? (1.0 - clip(norm, 0, 1) * 0.92) : 0.0
+  ```
+
+### 3A.3 `VRS_RATE` 与 `VBR_QUEUE_ARR3`（Software VRS + VBR 分箱队列）
+
+`EID 13930`（`cs_vrs_with_vbr_batching`, Shader `23436`）一次生成两张 `1/2 res R8_UINT` 纹理：
+
+1. **`VRS_RATE`（`arr=1`）3-bit 编码真值表**：`code = v & 7`，`mask = (code == 7) ? 0xF : (((code << 1) & 0xE) | 1)`，`samples = popcount(mask)`：
+
+| `code` | `mask`（二进制 4 位） | 着色样本数 (`2×2` quad) | 相对 `1×1` 全率节省 | F8 `B2` 固定色标 |
+| :-: | :-: | :-: | :-: | :--- |
+| `0` | `0001` | `1`（2×2 粗率） | **-75%** | 蓝 `[59, 130, 246]` |
+| `1` | `0011` | `2`（半率） | **-50%** | 绿 `[34, 197, 94]` |
+| `2` | `0101` | `2`（半率） | **-50%** | 绿 `[34, 197, 94]` |
+| `3` | `0111` | `3`（3/4 率） | **-25%** | 黄 `[234, 179, 8]` |
+| `4` | `1001` | `2`（半率） | **-50%** | 绿 `[34, 197, 94]` |
+| `5` | `1011` | `3`（3/4 率） | **-25%** | 黄 `[234, 179, 8]` |
+| `6` | `1101` | `3`（3/4 率） | **-25%** | 黄 `[234, 179, 8]` |
+| `7` | `1111` | `4`（1×1 全率） | `0%`（无降率） | 红 `[239, 68, 68]` |
+
+2. **`VBR_QUEUE_ARR3`（`arr=3`）**：3 个切片存放分箱后的着色工作项队列数据。`frame5081` 实测非零活跃占空比为 **`[99.87%, 99.89%, 99.94%]`**。IW9 正是通过 **VBR 工作队列分箱 + Software VRS** 替代传统基于距离切换 HLSL `Shader LOD`。
+
+### 3A.4 `GTAO_BENT_ARR4` 与 `SUNVIS_ARR4`（4 切片 2×2 棋盘交错数组）
+
+IW9 将许多全分辨率屏幕空间 Pass 拆成 `4` 个半分辨率纹理数组切片，按像素奇偶坐标写入：
+
+```text
+slice = (x & 1) | ((y & 1) << 1)
+
+(x=0,y=0) → slice 0    (x=1,y=0) → slice 1
+(x=0,y=1) → slice 2    (x=1,y=1) → slice 3
+```
+
+由于 `deinterleave_2x2(arr4)[0::2, 0::2]` 在数学上**严格等于 `arr4[0]`**，当半分辨率宽度 `>= 800` 时，Addon v3.3 **只回读 slice 0**，直接将 GPU 回读带宽与 `.bin` 磁盘体积砍掉 **75%（4× 压缩）**；离线 `.rdc` 校验则保持完整 4 切片反交错还原。
+
+- **`GTAO_BENT_ARR4` (`R32_UINT arr=4`)**：
+  - `bits [7:0]`：线性 GTAO 可见度（`gtao = (v & 0xFF) / 255.0`，`1.0` = 完全无遮蔽，`0.0` = 全遮蔽）。
+  - `bits [15:8]`：保留/辅助打包位。
+  - `bits [31:16]`：16-bit 八面体编码 Bent Normal（`u16 = (v >> 16) & 0xFFFF`）：
+    ```text
+    x = (u16 & 255) / 127.5 - 1.0
+    y = ((u16 >> 8) & 255) / 127.5 - 1.0
+    z = 1.0 - |x| - |y|
+    if (z < 0): nx = x - sign(x)*(-z), ny = y - sign(y)*(-z)
+    rgb = normalize(nx, ny, z) * 0.5 + 0.5
+    ```
+- **`SUNVIS_ARR4` (`R11G11B10_FLOAT arr=4`)**：`R` 通道为屏幕空间太阳阴影可见度 `[0, 1]`。因帧后段存在同规格的体积雾上采样缓冲（如 `Res 169859`），Worker 通过 **最早 `barrier_order` + 粘性锁** 准确锁定 `cs_sunvis`（`Res 169779`）。
+
+### 3A.5 `MAT_RT0`、`MAT_RT1`、`FORWARD_X4`（`R11G11B10_FLOAT` 打包与 MRT 区分）
+
+`R11G11B10_FLOAT` 是 32-bit 无符号高动态 HDR 浮点打包格式（无符号位，每通道 5-bit 指数）：
+
+```text
+31         22 21           11 10            0
+┌────────────┬───────────────┬───────────────┐
+│  B (10 b)  │   G (11 b)    │   R (11 b)    │
+│ exp5 man5  │  exp5 man6    │  exp5 man6    │
+└────────────┴───────────────┴───────────────┘
+R_f16 = ((v        & 0x7FF) << 4)   // 转 IEEE-754 fp16
+G_f16 = (((v>>11)  & 0x7FF) << 4)
+B_f16 = (((v>>22)  & 0x3FF) << 5)
+```
+
+- **`tag_mrt_signature` Pass 区分机制**：
+  - 第一组绑定的双 MRT（`1/2 res R11G11B10 x4`）被标记为不透明主材质输出：**`MAT_RT0`**（直接光/高光，v3.3 仅记句柄不回读）与 **`MAT_RT1`**（漫射/SSS 辐照度，回读供 `L1` 提取低通包络）。
+  - 后续出现的另一组不同 `RT0` 句柄的多 MRT 绑定（`frame5081 EID 24049..27792`，417 draws）被自动晋升为 **`FORWARD_X4`**（前向/半透明覆盖 Pass）。
+- 4x MSAA 的 `R11G11B10_FLOAT` 目标在 `on_barrier` 中 `copy_resource` 到 Addon 私有 MSAA 副本后，于 ReShade 独立命令列表执行硬件 `resolve_texture_region` 再回读。
+
+### 3A.6 `FOG_QUARTER`（1/4 分辨率体积雾）
+
+`EID 20711`（`cs_fog_raymarching`, `Res 169834`），格式 `R11G11B10_FLOAT`，精确 `1/4 × 1/4 = 6.25%` 内部分辨率像素量（如 `572×240` 或 `860×360`），储存体积散射 HDR 辐射度。
+
+### 3A.7 `VELOCITY_1920`（屏幕像素运动矢量）
+
+`EID 13286`（`cs_resolve_floatz_full_velocity`, `Res 169629`），格式 `full-res R16G16_FLOAT`。
+- **最关键避坑**：IW9 的运动矢量**单位直接是屏幕像素 `(vx_px, vy_px)`**，而非 UE 常见的 `[-1, 1]` 或 `[0, 1]` NDC/UV。若错误乘以分辨率会被放大 `2288×`。
+- `frame5081` 实测 `100%` finite，`p1 = 0.121 px`，`p50 = 0.956 px`，`p99 = 5.219 px`。
+
+### 3A.8 `SHADOW_CSM`、`GEOM_NORMAL_X4` 与 `Texture3D` Lightgrid Probes
+
+- **`SHADOW_CSM`（`D16_UNORM arr>=3`）**：`frame5081` 为 `2048×2048×3`（183 shadow draws）。由于在活跃 D3D12 游戏命令列表里直接拷贝 `D16` 深度平面极易导致驱动重置（`DXGI_ERROR_DEVICE_REMOVED`），**实机绝不拷贝 `D16`**，改为 `on_init_resource` 被动盘点尺寸/级联数写入 `perf.json`；离线 `.rdc` 则直接解码 `csm_d16_r169356.dds`。
+- **`GEOM_NORMAL_X4`（`1/2 res R16_UINT x4`）**：Visibility PrePass RT1（16-bit 八面体几何法线），离线校验保留，v3.3 实机默认跳过以节省 MSAA CS 回读预算。
+- **`Texture3D` Lightgrid Probes**：`EID 16450` PS `33382` 反汇编证实引擎内联读取 `StructuredBuffer<GfxReflectionProbeInstanceDescriptor>`（6-lobe SG）和 `Texture3D<float4>` Lightgrid，无独立屏幕 Probe ID RT。Addon 通过 `record_rt_inventory_locked` 统计所有 Default Heap 非 BC 压缩 `Texture3D` 规格与 MB 汇总到 `perf.json` 的 `vol_3d_top`。
+
+---
+
+## 3B. 16+1 诊断视图逐项全解与实战判读手册
+
+### 3B.1 `G1` Mesh Cluster LOD（网格簇层级与距离带）
+- **数据源与公式**：`VIS_ID_X4` (`valid = v&1`, `cluster_id = v>>12`) + `FLOATZ_1920` (`z_m`)；相邻像素 `cluster_id` 不同处亮度 × `0.45` 描黑轮廓。当无 FloatZ 时回退按 Cluster 屏幕像素覆盖面积分档（`>=4000 / >=1000 / >=250 / >=64 / <64 px`）。
+- **固定色标**：`LOD0 <8m` 蓝 / `LOD1 8–20m` 绿 / `LOD2 20–45m` 黄 / `LOD3 45–90m` 橙 / `LOD4 >90m` 红；黑底=天空或无效。
+- **健康 vs 病灶**：健康场景呈自然由蓝→绿→黄→橙→红的纵深过渡，且远处单个物体轮廓粗大（合理减面）。若远景橙/红区里轮廓密密麻麻发黑，说明 Meshlet / LOD 未有效简化。准星读数实时给出 `center_z_m`、`center_cluster_id`、`center_px_per_tri`。
+- **UE5 对标**：`viewmode lodcoloration` / `Nanite Overview (Clusters)`。
+
+### 3B.2 `G2` 远景代理 / 管线池（Far Proxy & Pipeline Pool）
+- **数据源与公式**：`VIS_ID_X4` `pool_flag = (v >> 4) & 1` 叠加 `z_m >= 35.0m` 远景带；统计 `proxy_pct`（池 1 或远景占比）与 `proxy_takeover_p10_m`（接管距离 10 分位）。
+- **固定色标**：蓝=池 0（近景/默认/动态）/ 青=池 1（静态/备池）/ 金=远景 `>=35m`。
+- **健康 vs 病灶**：远景建筑/地形应稳定过渡为青色或金色；若中远景大片仍滞留近景池，存在管线开销浪费；若近景（`<15m`）频繁出现金色/代理突跳，则是 HLOD 切换过激。
+- **UE5 对标**：`viewmode hlodcoloration` / `r.HLOD.ForceDisableCastDynamicShadow`。
+
+### 3B.3 `G3` 三角形密度（8×8 Tile Triangle Density）
+- **数据源与公式**：`VIS_ID_X4` `tri_uid = v >> 6`，在 8×8 tile 内向量化排序计数唯一三角形 `utris`，换算全分辨率等效 `px/tri = (vcount * 4.0) / max(utris, 1)`。
+- **固定色标**：红 `<1 px/tri`（严重亚像素微三角）/ 橙 `1–4 px/tri` / 黄 `4–16 px/tri` / 绿 `16–64 px/tri` / 蓝 `>64 px/tri`（高效粗三角）。
+- **健康 vs 病灶**：`frame5081` 离线混合测试基线为 `micro_tri_pct` 显式区分左粗右细；实机健康街道应以绿/黄为主，红橙微三角占比建议控制在 **`<10~15%`**。若某把枪械/远树/雕像整块发红橙，说明 LOD 减面不足或存在过度细分（Tessellation / 高模直塞）。
+- **UE5 对标**：`viewmode quadoverdraw` / `Nanite Triangle Density`。
+
+### 3B.4 `G4` 线性深度（Metric Linear Depth FloatZ）
+- **数据源与公式**：`FLOATZ_1920`（`R16_FLOAT`）按分段公式转米制，使用固定物理对数曲线 `0.15m..200m` 映射灰度，同步统计 `z_p1_m / z_p50_m / z_p99_m`。
+- **固定色标**：纯白≈`0.15m`（近平面/第一人称武器），逐级过渡到深灰/近黑≈`200m`；纯黑=无效/无穷远。
+- **健康 vs 病灶**：`frame5081` 实测 `z_p1_m ≈ 0.125m`、`z_p99_m ≈ 33.102m`（室内/街巷）；实机转视角时画面亮度必须保持恒定不抽动。若近处大面积过曝纯白或中景断层阶梯明显，说明近远平面精度分配不当。
+- **UE5 对标**：`SceneDepth`（`Material` / `Buffer Visualization -> Scene Depth`）。
+
+### 3B.5 `B1` VBR 着色队列（Visibility Buffer Shading Work Queue）
+- **数据源与公式**：`VBR_QUEUE_ARR3` 全部 3 个 `R8_UINT` 切片；`active = (arr3 > 0).mean(axis=0)`，`inten = arr3.mean(axis=0) / 255`，`heat = clip(0.55*active + 0.45*inten, 0, 1)` 映射蓝→青→绿→黄→红热力。
+- **固定色标**：深蓝=空队列/低密；绿/黄=正常分箱；红=极高队列活跃/密度。
+- **健康 vs 病灶**：`frame5081` 实测 3 切片均达 `99.8%+` 活跃（全屏进入 VBR 分箱）。若局部呈现异常暗洞或空切片，需检查该材质是否退化回传统前向路径。
+- **UE5 对标**：`Shading Binning` / `viewmode shadercomplexity`（概念上 IW9 以 VBR+VRS 替代距离 Shader LOD）。
+
+### 3B.6 `B2` Software VRS 着色率
+- **数据源与公式**：`VRS_RATE` 按 `EID 13930` 位掩码逆解 `samples ∈ {1,2,3,4}`，统计 `vrs_coarse_pct`（`<4x` 占比）及 `1x/2x/3x/4x` 分布。
+- **固定色标**：蓝=`1x`（省 75%）/ 绿=`2x`（省 50%）/ 黄=`3x`（省 25%）/ 红=`4x`（全率）。
+- **健康 vs 病灶**：`frame5081` 静止/质量档实测 **`100% 4x 全率`**；动态高速旋转或性能档下，天空、暗角、高速模糊边缘应成片出现绿/蓝降率区。若性能档全屏死红且帧率紧张，说明 VRS 启发式阈值过保守。
+- **UE5 对标**：`r.VRS.Visualize 1` / `r.VRS.Enable 1`。
+
+### 3B.7 `B3` 4x MSAA 边缘复杂度
+- **数据源与公式**：`VIS_ID_X4` 中由 `g_csVis` 写入 `bits [3:1]` 的真实去重子样本数 `1..4`（离线 raw DDS 回退为 4 邻域差分近似），统计 `msaa_edge_pct`（`>1` 样本像素占比）。
+- **固定色标**：深灰蓝=`1`（平坦内部）/ 青=`2`（普通几何边）/ 琥珀=`3`（角点/细枝）/ 紫红=`4`（最差情况逐样本着色）。
+- **健康 vs 病灶**：实机健康硬表面场景应大面积深灰蓝，仅物体轮廓带青线；若树冠、草丛、铁丝网附近出现大片紫红块，说明镂空 Alpha Test 正在把半分辨率 4x MSAA 的着色量拉满 `4×`。
+- **UE5 对标**：`MSAA Sample Frequency` / 自定义 `SV_Coverage` 调试视图。
+
+### 3B.8 `B4` 前向 / 半透明覆盖
+- **数据源与公式**：`FORWARD_X4`（第二组半分辨率多 MRT `R11G11B10 x4`），`cov_mask = max(R,G,B) > 1e-5`；亮度 `clip(log1p(lum*3)/2.2, 0.15, 1)` 映射热力，结合 `perf.json` 的 `trans_draws`。
+- **固定色标**：深海军蓝=无覆盖；蓝→绿→黄→红=前向/半透明亮度递增。
+- **健康 vs 病灶**：`frame5081` 实测非零覆盖率高达 **`79.48%~84.11%`**（`417` draws）。如果低视角战斗时烟雾/爆炸叠加导致全屏发红且 `trans_draws > 500`，应重点排查粒子 Overdraw 与全屏后处理雾片。
+- **UE5 对标**：`viewmode shadercomplexity`（半透明叠加视图）。
+
+### 3B.9 `L1` Probe 与漫射辐照度
+- **数据源与公式**：`MAT_RT1` 经 HDR 色调映射后在 1/4 分辨率高斯模糊提取低通漫射照度包络，再叠加青绿等照度带（`abs(lum*8 - round(lum*8)) < 0.07`）；同时展示 `perf.json` 盘点到的全部 `Texture3D` 张数与 MB。
+- **固定色标**：柔和模糊色调=漫射照度；青绿等高线=照度等值梯度带。
+- **健康 vs 病灶**：等照度带应在墙面、走廊平滑弯曲过渡；若在房间门口或物件接缝处出现明显突变折断或色块跳变，说明 Lightgrid / Irradiance Probe 分辨率不足或漏光（Leak）。
+- **UE5 对标**：`r.VolumetricLightmap` / `ShowFlag.VolumetricLightmap`。
+
+### 3B.10 `L2` CSM 阴影预算与接触半影
+- **数据源与公式**：离线模式解码 `SHADOW_CSM`（`D16 arr=3`）三张 `320×320` 并排图与非空占比；实机模式严禁直拷 `D16`，改为渲染 `SUNVIS_ARR4` 接触半影梯度边缘导数（`abs(dx) + abs(dy)`）叠加 `csm_w×csm_h×cascades` 显存估算与 `shadow_draws` 规格卡。
+- **固定色标**：离线=深度灰度；实机=金黄色半影锐利轮廓 + 顶栏 `D16 MB` 规格。
+- **健康 vs 病灶**：`frame5081` 离线实测 `2048×2048×3 D16 = 24 MB`、`183` shadow draws；实机 `3440×1440` `perf.json` 实测还存在 `1536×1536×40` 局部阴影图集池（`180 MB`）。若 `shadow_draws` 过高或图集池爆炸，优先收紧远级联投射列表与静态缓存策略。
+- **UE5 对标**：`r.Shadow.CSM.VisualizeCascades` / `VSM Overview`。
+
+### 3B.11 `L3` 太阳阴影可见度（`cs_sunvis`）
+- **数据源与公式**：`SUNVIS_ARR4` 的 `R` 通道（`[0, 1]`），支持 4 层 `2×2` 反交错还原；统计 `mean_vis`。
+- **固定色标**：纯白=`1.0`（阳光直射）/ 灰=半影 / 纯黑=`0.0`（阴影遮蔽）。
+- **健康 vs 病灶**：角色脚下、墙根、武器边缘应有清晰稳定的接触阴影且无条纹棋盘格残留；若室内出现大面积异常漏白，排查 `bias` 与 `SUNVIS` / `FOG` 槽位是否误选。
+- **UE5 对标**：`Buffer Visualization -> WorldNormal/ShadowMask` / `r.ContactShadows`。
+
+### 3B.12 `L4` GTAO 环境光遮蔽
+- **数据源与公式**：`GTAO_BENT_ARR4` 低 8 位 `(v & 0xFF) / 255.0`，统计 `gtao_mean`。
+- **固定色标**：纯白=`1.0`（无遮蔽）/ 纯黑=`0.0`（强角落遮蔽）。
+- **健康 vs 病灶**：墙角、桌底、武器折痕应有自然柔和暗角，开阔天空/亮面接近纯白（实机 `slot 86` `gtao_mean ≈ 0.97`）。若整幅图偏死黑或出现明显 2×2 闪烁条纹，说明交错滤波或深度阈值失配。
+- **UE5 对标**：`Buffer Visualization -> Ambient Occlusion`（`r.GTAO`）。
+
+### 3B.13 `T1` 运动矢量（像素单位）
+- **数据源与公式**：`VELOCITY_1920`（`R16G16_FLOAT`，单位直接为 `px`），`mag = hypot(vx, vy)`、`angle = atan2(vy, vx)/(2π) + 0.5`、`val = clip(mag / 8.0, 0, 1)`；`mag < 0.05px` 涂暗蓝 `[0.06, 0.09, 0.16]`；统计 `zero_mv_pct`、`vel_p50_px`、`vel_p99_px`。
+- **固定色标**：色相=屏幕运动方向；亮度=速度大小（`>=8px` 饱和）；暗蓝=静止区（`<0.05px`）。
+- **健康 vs 病灶**：`frame5081` 实测 **`p50 = 0.956 px`，`p99 = 5.219 px`**。当角色/车辆/摆动草木移动时，**若某个动态物体仍呈暗蓝色，即抓到漏写 Motion Vector（DLSS/TAA 鬼影与拖影的头号元凶）**。
+- **UE5 对标**：`viewmode visualizevelocity` / `r.BasePassOutputsVelocity`。
+
+### 3B.14 `T2` 体积雾 1/4 分辨率
+- **数据源与公式**：`FOG_QUARTER`（`1/4 res R11G11B10`）HDR 色调映射后，**故意使用 `Image.Resampling.NEAREST` 放大**。
+- **固定色标**：HDR 体积散射颜色（强行暴露 `4×4` 块状像素）。
+- **健康 vs 病灶**：对比 `1/4` 像素网格尺寸（仅 `6.25%` 像素量）与前景硬边缘遮挡；若雾边缘光晕渗漏严重，应提高双边上采样深度权重或适当加密 raymarch 切片。
+- **UE5 对标**：`r.VolumetricFog.GridPixelSize` / `r.VolumetricFog.GridSizeZ`。
+
+### 3B.15 `T3` Cluster 合批粒度
+- **数据源与公式**：`VIS_ID_X4` `cluster_id = v >> 12`，经 Knuth 乘法哈希 `((id * 2654435761) >> 24) & 0xFF` 查 256 色 `_CLUSTER_LUT`；统计 `visible_clusters` 与 `avg_px_per_cluster = (valid_px * 4) / n_clusters`。
+- **固定色标**：相邻 Cluster 高区分度伪彩，深灰=`invalid`。
+- **健康 vs 病灶**：大墙面/路面应呈现大片均匀同色块；若中远景小道具内部破碎成海量彩色雪花点，说明网格切分过碎或 GPU Culling 合批失效，会抬高列表开销与 PrePass 带宽。
+- **UE5 对标**：`Nanite Overview -> Clusters` / `stat PrimitiveStats`。
+
+### 3B.16 `T4` RT 显存与分辨率账本
+- **数据源与公式**：`perf.json` 全量 Default Heap 非 BC 压缩 2D RT/DSV/UAV 与 3D Texture 盘点（含 mip 链 `× 4/3` 系数与 `samples` 乘数），按占用字节降序渲染 Top 12 2D RT 条形图 + Top 8 3D 体积摘要。
+- **固定色标**：橙条=`MSAA RT` / 蓝条=`Depth/DSV` / 绿条=`Color/UAV RT`。
+- **健康 vs 病灶**：`3440×1440` 原生实机实测：`216` 张屏幕/UAV RT 合计 **`1976.56 MB`**（含 `1536×1536×40` 阴影池 `180 MB`、`1024×1024×64` `128 MB`），`85` 张 `Texture3D` 合计 **`539.93 MB`**（多张 `320×144×256` 体积雾/Lightgrid）。若与自研项目对比某项 RT 占比畸高，可立即定位到具体分辨率、数组层数或未开 MSAA/压缩格式的问题。
+- **UE5 对标**：`r.DumpRenderTargets` / `RenderResourceViewer` / `stat RHI`。
+
+### 3B.17 参考视图 `06B`：GTAO 弯曲法线（Octahedral Bent Normal）
+- **数据源与公式**：`GTAO_BENT_ARR4` 高 16 位 `(v >> 16) & 0xFFFF` 经 `oct16` 反解并归一化至 `[0, 1]` RGB（导出至 `state.json["items"]["17"]` 与 HTML 报告末尾）。
+- **固定色标**：法线分量 `X→R, Y→G, Z→B`。
+- **健康 vs 病灶**：平坦开阔地面应接近稳定中性方向，墙角与凹陷处法线向量应明显偏向开阔天空侧（Bent）；若出现整片随机噪点或上下颠倒翻转，说明八面体打包位序或手性约定有误。
+- **UE5 对标**：`Buffer Visualization -> World Normal`（近似对比） / 材质 `Bent Normal` 自定义输出。
+
+---
+
 ## 4. 六大核心设计决策
 
 1. **按“性能因果问题”设计，不照搬传统 Deferred G-Buffer**：IW9 走半分辨率 4x MSAA Visibility Buffer + VBR/VRS + 双 MRT 光照，照搬 UE 的 BaseColor/Roughness/Metallic 清单会产生大量误导空项；改为 `G → B → L → 4` 后每一格都直接对应一个可优化的性能旋钮。
