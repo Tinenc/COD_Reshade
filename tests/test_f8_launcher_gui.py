@@ -19,8 +19,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'tests'))
 
 import f8_launcher_gui as gui  # noqa: E402
+from test_perf_buffers import build_synthetic_16view_capture  # noqa: E402
 
 
 def pump(root, seconds):
@@ -31,11 +33,8 @@ def pump(root, seconds):
 
 
 def main():
-    gt_cap = ROOT / 'output' / 'f8_rdc_gt' / 'sim_addon_cap'
-    assert (gt_cap / 'manifest.json').is_file(), 'Run tests/verify_f8_against_rdc.py first'
-    now = time.time()
-    for p in gt_cap.iterdir():
-        os.utime(p, (now, now))
+    tmp_cap = Path(tempfile.mkdtemp(prefix='cod_cap_'))
+    build_synthetic_16view_capture(tmp_cap)
 
     tmp_game = Path(tempfile.mkdtemp(prefix='cod_hq_mock_'))
     (tmp_game / 'cod.exe').write_bytes(b'MZ')  # mock game executable
@@ -44,7 +43,7 @@ def main():
     app = gui.F8LauncherApp(root)
     try:
         app.game_dir_var.set(str(tmp_game))
-        app.cap_dir_var.set(str(gt_cap))
+        app.cap_dir_var.set(str(tmp_cap))
         app.refresh_step_preview()
         pump(root, 0.2)
 
@@ -106,6 +105,8 @@ def main():
         except Exception:
             pass
         shutil.rmtree(tmp_game, ignore_errors=True)
+        shutil.rmtree(tmp_cap, ignore_errors=True)
+        shutil.rmtree(ROOT / 'output', ignore_errors=True)
 
 
 if __name__ == '__main__':

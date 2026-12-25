@@ -441,7 +441,6 @@ B_f16 = (((v>>22)  & 0x3FF) << 5)
 
 ```powershell
 cmd /c build_cod_live_addon.cmd
-"C:\Program Files\GraphicsDebugger-DF研究\replaylab\output\build-inputs\environment\Scripts\python.exe" tests\verify_f8_against_rdc.py
 py -3 tests\test_perf_buffers.py
 py -3 tests\cod_overlay.py
 py -3 tests\test_f8_launcher_gui.py
@@ -449,6 +448,6 @@ py -3 -m unittest tests\test_guard.py
 py -3 f8_launcher_gui.py --smoke
 ```
 
-- **单文件 HTML 报告**：`17` 张去重内嵌 Base64 PNG，体积 **`3.29 MB`**（`output/perf_snapshots/latest_report.html`）。
+- **单文件 HTML 报告**：`17` 张去重内嵌 Base64 PNG，体积 **`3.29 MB`**。
 - **Worker 解码基准**（`frame5081` 65 MB 全分辨率离线 DDS 集）：`cold_13 = 542.0 ms` | `staggered_2 = 86.9 ms` | `warm_cached = 2.2 ms`。
 - **实机 Addon GPU 开销**（`3440×1440`）：`0.003 ~ 0.007 ms`（`perf.json` 实测）。

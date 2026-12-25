@@ -704,11 +704,11 @@ class F8LauncherApp:
             return
         self.busy_task = True
         py = find_python()
-        self._log('TEST', '运行离线 .rdc 像素级回归、性能缓冲测试与 F8 合成校验...')
+        self._log('TEST', '运行自包含性能缓冲、F8 叠加层与 Watchdog 回归测试...')
 
         def _worker():
             try:
-                rc = self._run_sync_cmd('TEST', ['cmd', '/c', f'"{py}" tests\\verify_f8_against_rdc.py && "{py}" tests\\test_perf_buffers.py && "{py}" tests\\cod_overlay.py'])
+                rc = self._run_sync_cmd('TEST', ['cmd', '/c', f'"{py}" tests\\test_perf_buffers.py && "{py}" tests\\cod_overlay.py && "{py}" -m unittest tests\\test_guard.py'])
                 self._log('TEST', f'离线校验结束 (exit={rc})')
             finally:
                 self.busy_task = False

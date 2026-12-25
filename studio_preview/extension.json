@@ -1,9 +1,0 @@
-{
-    "extension_api": 1,
-    "name": "Material Studio Preview",
-    "version": "1.0.0",
-    "minimum_renderdoc": "1.0",
-    "description": "Read-only UE-style preview of the local Material Studio D3D12 demo.",
-    "author": "Local Studio",
-    "url": ""
-}

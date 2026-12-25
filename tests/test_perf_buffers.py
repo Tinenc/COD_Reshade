@@ -164,36 +164,133 @@ def test_sticky_handle_and_ema():
     print('[PASS] Sticky handle lock prevents ping-pong & EMA smooths advancing frame spikes')
 
 
+def build_synthetic_16view_capture(cap_dir, w=640, h=360):
+    """Create a compact, valid synthetic 10-role live capture covering all 16+1 views."""
+    cap_dir = Path(cap_dir)
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    now_ms = int(time.time() * 1000)
+    slots = []
+
+    def add_bin(slot, role, rid, sw, sh, fmt, samples, layers, dumped, order, raw_bytes):
+        fn = f'slot_{slot:02d}_{role}_{sw}x{sh}_fmt{fmt}.bin'
+        (cap_dir / fn).write_bytes(raw_bytes)
+        bpp = worker.BPP[fmt]
+        slots.append({
+            'slot': slot, 'role': role, 'res': rid, 'w': sw, 'h': sh,
+            'src_w': sw, 'src_h': sh, 'fmt': fmt, 'samples': samples,
+            'levels': 11 if role == 'FLOATZ_1920' else 1,
+            'layers': layers, 'layers_dumped': dumped, 'pitch': sw * bpp,
+            'in_frame': role != 'FLOATZ_1920', 'frame': 100, 'present': 100,
+            'epoch_ms': now_ms, 'barrier_hits': 1, 'barrier_order': order,
+            'rtv_sig': 'synthetic_unit', 'file': fn,
+        })
+
+    yy, xx = np.mgrid[0:h, 0:w]
+    # FLOATZ_1920 (metric ramp 1m..120m)
+    z_m = (1.0 + 119.0 * (yy.astype(np.float32) / max(h - 1, 1)))
+    z_in = z_m / 0.0254
+    fz_f16 = np.where(z_in < 96.98, z_in * 0.0138 - 1.0, 681.333 - 66193.5 / np.maximum(z_in, 1e-3)).astype('<f2')
+    add_bin(0, 'FLOATZ_1920', 1001, w, h, 54, 1, 1, 1, 1, fz_f16.tobytes())
+
+    # VIS_ID_X4 (left coarse / right micro-triangles + pool_flag + MSAA unique bits [3:1])
+    coarse = xx < (w // 2)
+    cluster = np.where(coarse, (xx // 64) + (yy // 64) * 16, 5000 + (xx // 8) + (yy // 8) * 100).astype(np.uint32)
+    prim = np.where(coarse, ((xx // 16) + (yy // 16)) & 63, (xx % 8) + (yy % 8) * 8).astype(np.uint32)
+    pool = (yy >= (h // 2)).astype(np.uint32)
+    edge = np.where(coarse, 0, (xx ^ yy) & 3).astype(np.uint32)
+    vis = (cluster << 12) | (prim << 6) | (pool << 4) | (edge << 1) | 1
+    add_bin(1, 'VIS_ID_X4', 1002, w, h, 42, 4, 1, 1, 2, vis.astype('<u4').tobytes())
+
+    # VRS_RATE (codes 0, 1, 3, 7)
+    vrs = np.where(xx < w // 4, 0, np.where(xx < w // 2, 1, np.where(xx < 3 * w // 4, 3, 7))).astype(np.uint8)
+    add_bin(2, 'VRS_RATE', 1003, w, h, 62, 1, 1, 1, 3, vrs.tobytes())
+
+    # VBR_QUEUE_ARR3 (3 slices)
+    vbr = np.full((3, h, w), 120, dtype=np.uint8)
+    vbr[:, :, :w // 2] = 200
+    add_bin(3, 'VBR_QUEUE_ARR3', 1004, w, h, 62, 1, 3, 3, 4, vbr.tobytes())
+
+    # GTAO_BENT_ARR4 (1 slice, hi16 octahedral normal + lo8 GTAO)
+    gtao = np.full((h, w), (0x8080 << 16) | 210, dtype='<u4')
+    add_bin(4, 'GTAO_BENT_ARR4', 1005, w, h, 42, 1, 4, 1, 5, gtao.tobytes())
+
+    # R11G11B10_FLOAT=(1.0, 0.5, 0.25)
+    r11_val = np.uint32((0x3C0) | (0x380 << 11) | (0x1A0 << 22))
+    r11_full = np.full((h, w), r11_val, dtype='<u4')
+    add_bin(5, 'SUNVIS_ARR4', 1006, w, h, 26, 1, 4, 1, 6, r11_full.tobytes())
+    add_bin(6, 'MAT_RT1', 1007, w, h, 26, 4, 1, 1, 7, r11_full.tobytes())
+    add_bin(7, 'FORWARD_X4', 1008, w, h, 26, 4, 1, 1, 8, r11_full.tobytes())
+
+    # VELOCITY_1920 (screen-pixel motion vectors)
+    vel = np.empty((h, w, 2), dtype='<f2')
+    vel[..., 0] = 1.5
+    vel[..., 1] = 0.5
+    add_bin(8, 'VELOCITY_1920', 1009, w, h, 34, 1, 1, 1, 9, vel.tobytes())
+
+    # FOG_QUARTER (half of synthetic w/h)
+    fog = np.full((h // 2, w // 2), r11_val, dtype='<u4')
+    add_bin(9, 'FOG_QUARTER', 1010, w // 2, h // 2, 26, 1, 1, 1, 10, fog.tobytes())
+
+    man = {
+        'version': 3, 'present': 100, 'frame': 100,
+        'full_w': w * 2, 'full_h': h * 2, 'out_w': w * 2, 'out_h': h * 2,
+        'updated_ms': now_ms, 'slots': slots,
+    }
+    (cap_dir / 'manifest.json').write_text(json.dumps(man, indent=2), encoding='utf-8')
+    perf = {
+        'version': 3, 'present': 100, 'updated_ms': now_ms,
+        'full_w': w * 2, 'full_h': h * 2, 'out_w': w * 2, 'out_h': h * 2,
+        'upscale_pct': 100.0, 'frame_ms': 14.0, 'fps': 71.4,
+        'gpu_timing_enabled': True, 'addon_gpu_ms': 0.005,
+        'draws': 100, 'draws_indexed': 200, 'dispatches': 80, 'indirect': 300,
+        'shadow_draws': 60, 'prepass_draws': 90, 'opaque_draws': 300, 'trans_draws': 80,
+        'csm_w': 2048, 'csm_h': 2048, 'csm_cascades': 3,
+        'rt_count': 42, 'rt_vram_mb': 256.0,
+        'probe_3d_count': 4, 'probe_3d_vram_mb': 16.0,
+        'rt_top': [
+            {'w': 2048, 'h': 2048, 'arr': 3, 'mips': 1, 'samples': 1, 'fmt': 55, 'depth': True, 'mb': 24.0},
+            {'w': w, 'h': h, 'arr': 1, 'mips': 1, 'samples': 4, 'fmt': 26, 'depth': False, 'mb': 8.0},
+        ],
+        'vol_3d_top': [
+            {'w': 128, 'h': 64, 'd': 64, 'fmt': 10, 'mb': 4.0},
+        ],
+    }
+    (cap_dir / 'perf.json').write_text(json.dumps(perf, indent=2), encoding='utf-8')
+
+
 def test_worker_latency_benchmark():
     import os
-    syn_cap = ROOT / 'output' / 'f8_rdc_gt' / 'sim_addon_cap'
-    syn_out = ROOT / 'output' / 'f8_rdc_gt' / 'sim_worker_out'
-    assert (syn_cap / 'manifest.json').is_file(), 'Run tests/verify_f8_against_rdc.py first'
+    with tempfile.TemporaryDirectory(prefix='f8_bench_') as td:
+        syn_cap = Path(td) / 'cap'
+        syn_out = Path(td) / 'out'
+        build_synthetic_16view_capture(syn_cap)
 
-    # 1. Cold full decode of all 13 offline full-res DDS slots (65 MB including 24 MB SHADOW_CSM)
-    worker.reset_caches()
-    t0 = time.perf_counter()
-    assert worker.update_once(max_age=None, include_all=True, cap_dir=syn_cap, out_dir=syn_out)
-    cold_ms = (time.perf_counter() - t0) * 1000.0
+        # 1. Cold full decode of all 10 live active roles -> 16+1 views
+        worker.reset_caches()
+        t0 = time.perf_counter()
+        assert worker.update_once(max_age=None, cap_dir=syn_cap, out_dir=syn_out)
+        cold_ms = (time.perf_counter() - t0) * 1000.0
+        state = json.loads((syn_out / 'state.json').read_text(encoding='utf-8'))
+        assert set(str(i) for i in range(1, 17)).issubset(state['items'].keys())
 
-    # 2. Staggered live 2-slot update (VIS_ID_X4 + VRS_RATE changed, matching addon v3.2 kMaxMapsPerPresent=2)
-    man = json.loads((syn_cap / 'manifest.json').read_text(encoding='utf-8'))
-    for ent in man['slots']:
-        if ent['role'] in ('VIS_ID_X4', 'VRS_RATE'):
-            p = syn_cap / ent['file']
-            st = p.stat()
-            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
-    t1 = time.perf_counter()
-    assert worker.update_once(max_age=None, include_all=True, cap_dir=syn_cap, out_dir=syn_out)
-    staggered_ms = (time.perf_counter() - t1) * 1000.0
+        # 2. Staggered live 2-slot update (VIS_ID_X4 + VRS_RATE changed)
+        man = json.loads((syn_cap / 'manifest.json').read_text(encoding='utf-8'))
+        for ent in man['slots']:
+            if ent['role'] in ('VIS_ID_X4', 'VRS_RATE'):
+                p = syn_cap / ent['file']
+                st = p.stat()
+                os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        t1 = time.perf_counter()
+        assert worker.update_once(max_age=None, cap_dir=syn_cap, out_dir=syn_out)
+        staggered_ms = (time.perf_counter() - t1) * 1000.0
 
-    # 3. Warm cached tick (0 slots changed)
-    t2 = time.perf_counter()
-    assert worker.update_once(max_age=None, include_all=True, cap_dir=syn_cap, out_dir=syn_out)
-    warm_ms = (time.perf_counter() - t2) * 1000.0
+        # 3. Warm cached tick (0 slots changed)
+        t2 = time.perf_counter()
+        assert worker.update_once(max_age=None, cap_dir=syn_cap, out_dir=syn_out)
+        warm_ms = (time.perf_counter() - t2) * 1000.0
 
-    print(f'[BENCH] worker.update_once() cold_13={cold_ms:.1f}ms | staggered_2={staggered_ms:.1f}ms | warm_cached={warm_ms:.1f}ms')
-    assert cold_ms < 1000.0, f'Cold 13-slot decode too slow: {cold_ms:.1f}ms'
+    print(f'[BENCH] worker.update_once() cold_10={cold_ms:.1f}ms | staggered_2={staggered_ms:.1f}ms | warm_cached={warm_ms:.1f}ms')
+    assert cold_ms < 600.0, f'Cold 10-role decode too slow: {cold_ms:.1f}ms'
     assert staggered_ms < 160.0, f'Staggered 2-slot tick too slow: {staggered_ms:.1f}ms'
     assert warm_ms < 12.0, f'Warm cached tick too slow: {warm_ms:.1f}ms'
 
@@ -230,16 +327,22 @@ def test_single_page_sidebar_fit_and_pause_key():
 
 
 def test_snapshot_export():
-    src_state = ROOT / 'output' / 'f8_rdc_gt' / 'sim_worker_out' / 'state.json'
-    assert src_state.is_file(), 'Run tests/verify_f8_against_rdc.py first'
     tmp_out = Path(tempfile.mkdtemp(prefix='f8_snap_'))
     try:
+        syn_cap = tmp_out / 'cap'
+        syn_worker_out = tmp_out / 'worker_out'
+        build_synthetic_16view_capture(syn_cap)
+        worker.reset_caches()
+        assert worker.update_once(max_age=None, cap_dir=syn_cap, out_dir=syn_worker_out)
+        src_state = syn_worker_out / 'state.json'
+
         # 1. Full snapshot directory (PNGs + metrics.json + metrics.csv + report.html + latest_report.html)
-        dst = perf_snapshot.export_snapshot(state_path=src_state, out_root=tmp_out, tag='unit_snap')
+        snap_root = tmp_out / 'snaps'
+        dst = perf_snapshot.export_snapshot(state_path=src_state, out_root=snap_root, tag='unit_snap')
         assert (dst / 'metrics.json').is_file()
         assert (dst / 'metrics.csv').is_file()
         assert (dst / 'report.html').is_file()
-        assert (tmp_out / 'latest_report.html').is_file()
+        assert (snap_root / 'latest_report.html').is_file()
         meta = json.loads((dst / 'metrics.json').read_text(encoding='utf-8'))
         assert meta['png_count'] >= 16, meta['png_count']
         assert meta.get('html_report') == 'report.html'

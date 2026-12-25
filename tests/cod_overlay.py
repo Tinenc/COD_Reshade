@@ -7,6 +7,7 @@ import ctypes
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,7 +20,7 @@ import cod_f8  # noqa: E402
 from studio_preview import live_channels  # noqa: E402
 from studio_preview.cod import W, H, CodPublisher, CodFeed  # noqa: E402
 
-OUT = ROOT / 'output' / 'cod_synthetic'
+OUT = Path(tempfile.mkdtemp(prefix='cod_f8_syn_'))
 
 
 def synthetic_frame():
@@ -165,6 +166,7 @@ def main():
             os.environ.pop('COD_REAL_CHANNEL_DIR', None)
         else:
             os.environ['COD_REAL_CHANNEL_DIR'] = old_real
+        shutil.rmtree(str(OUT), ignore_errors=True)
 
 
 if __name__ == '__main__':

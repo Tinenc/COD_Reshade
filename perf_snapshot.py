@@ -21,7 +21,6 @@ from studio_preview import f8_channels
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_STATE = ROOT / 'output' / 'cod_hq_live' / 'live_buffers' / 'state.json'
-FALLBACK_STATE = ROOT / 'output' / 'f8_rdc_gt' / 'sim_worker_out' / 'state.json'
 DEFAULT_OUT_ROOT = ROOT / 'output' / 'perf_snapshots'
 
 METRIC_META = [
@@ -98,16 +97,10 @@ def default_desktop_dir() -> Path:
 
 
 def _resolve_state_path(state_path=None) -> Path:
-    if state_path:
-        p = Path(state_path)
-        if not p.is_file():
-            raise FileNotFoundError(f'Missing state.json: {p}')
-        return p
-    if DEFAULT_STATE.is_file():
-        return DEFAULT_STATE
-    if FALLBACK_STATE.is_file():
-        return FALLBACK_STATE
-    raise FileNotFoundError(f'Missing state.json: {DEFAULT_STATE}')
+    p = Path(state_path) if state_path else DEFAULT_STATE
+    if not p.is_file():
+        raise FileNotFoundError(f'Missing state.json: {p}')
+    return p
 
 
 def _encode_png_b64(img_path: Path) -> str:

@@ -7,39 +7,16 @@
 *.pfx
 *.p12
 
-# Python and Node dependencies and caches
+# Python caches
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
-node_modules/
 
-# Raw captures and local runtime files
+# Local captures, build outputs and runtime files
 *.rdc
 *.dmp
 *.log
-/vendor/setup.zip
-/lab/*
-!/lab/effects/
-/bufferlab/
-/studio/
-
-# Build output (keep dependency manifests)
 /build/*
-!/build/package.json
-!/build/package-lock.json
-
-# Analysis output (keep the reports linked from the documentation)
 /output/*
-!/output/buffers/
-/output/buffers/*
-!/output/buffers/REPORT.md
-!/output/buffers/UE59.md
-!/output/buffers/manifest.json
-!/output/buffers/repeat.json
-!/output/cod_hq_live/
-/output/cod_hq_live/*
-!/output/cod_hq_live/REPORT.md
-!/output/live/
-/output/live/*
-!/output/live/REPORT.md
+/vendor/setup.zip
