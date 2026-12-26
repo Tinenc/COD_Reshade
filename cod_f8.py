@@ -175,21 +175,22 @@ def _scale(cw, ch):
 
 def status_text(status, number):
     real_ok, real_present = f8_channels.real_session_info()
+    label = f8_channels.active_profile().DISPLAY_NAME
     if real_ok:
-        return 'COD HQ / ReShade 实时诊断 · 帧 #%d' % (real_present or number), 'live'
+        return '%s / ReShade 实时诊断 · 帧 #%d' % (label, real_present or number), 'live'
     if status.get('frozen'):
-        return 'COD HQ / 画面冻结 · 最后帧 #%d' % number, 'frozen'
+        return '%s / 画面冻结 · 最后帧 #%d' % (label, number), 'frozen'
     fresh = bool(status.get('pixel_fresh'))
     age = status.get('age_ms')
     if fresh and age is not None and age > 750:
         fresh = False
     if fresh:
-        return 'COD HQ / 实时 · 客户端帧号 #%d' % number, 'live'
+        return '%s / 实时 · 客户端帧号 #%d' % (label, number), 'live'
     if status.get('client_fresh') and not status.get('ever_pixel'):
-        return 'COD HQ / 已连接，等待画面', 'waiting'
+        return '%s / 已连接，等待画面' % label, 'waiting'
     if status.get('ever_pixel'):
-        return 'COD HQ / 数据源已断开 · 最后帧 #%d' % number, 'offline'
-    return '等待 COD HQ 数据源', 'idle'
+        return '%s / 数据源已断开 · 最后帧 #%d' % (label, number), 'offline'
+    return '等待 %s 数据源' % label, 'idle'
 
 
 def _fresh(status):
@@ -335,11 +336,19 @@ def compose(state, cw, ch, pixels, status, number, cache=None):
             hud_parts.append(f'Draw:{draws}')
         if vram > 0:
             hud_parts.append(f'RT:{vram:.0f}MB')
-        if mt is not None:
-            hud_parts.append(f'微三角:{mt:.1f}%')
-        cz = perf.get('center_z_m', 0.0)
-        if cz > 0:
-            hud_parts.append(f'Z:{cz:.1f}m')
+        if f8_channels.PROFILE_NAME == 'df_ue4':
+            pbr_v = perf.get('pbr_violation_pct', None)
+            lr_v = perf.get('low_rough_pct', None)
+            if pbr_v is not None:
+                hud_parts.append(f'PBR违规:{pbr_v:.1f}%')
+            if lr_v is not None:
+                hud_parts.append(f'低粗糙:{lr_v:.1f}%')
+        else:
+            if mt is not None:
+                hud_parts.append(f'微三角:{mt:.1f}%')
+            cz = perf.get('center_z_m', 0.0)
+            if cz > 0:
+                hud_parts.append(f'Z:{cz:.1f}m')
         if hud_parts and cw >= 960:
             _text(draw, x, header // 2, '  ·  '.join(hud_parts), small_f, GOLD, 'lm')
 

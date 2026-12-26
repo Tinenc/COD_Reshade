@@ -35,14 +35,19 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+import profiles
+from profiles import df_ue4
+
 ROOT = Path(__file__).resolve().parent
 
 
 def _cap_dir():
-    env = os.environ.get('COD_LIVE_CAPTURE_DIR')
-    if env:
-        return Path(env)
-    return Path.home() / 'Desktop' / 'cod_live_capture'
+    for key in ('DF_LIVE_CAPTURE_DIR', 'COD_LIVE_CAPTURE_DIR'):
+        env = os.environ.get(key)
+        if env:
+            return Path(env)
+    sub = profiles.get_profile().DEFAULT_CAPTURE_SUBDIR
+    return Path.home() / 'Desktop' / sub
 
 
 CAP = _cap_dir()
@@ -68,10 +73,16 @@ CORE_ROLES = {
 
 BPP = {
     10: 8,   # R16G16B16A16_FLOAT
+    11: 8,   # R16G16B16A16_UNORM
+    23: 4,   # R10G10B10A2_TYPELESS
+    24: 4,   # R10G10B10A2_UNORM
     26: 4,   # R11G11B10_FLOAT
+    27: 4,   # R8G8B8A8_TYPELESS
     28: 4,   # R8G8B8A8_UNORM
+    29: 4,   # R8G8B8A8_UNORM_SRGB
     31: 4,   # R8G8B8A8_SNORM
     34: 4,   # R16G16_FLOAT
+    35: 4,   # R16G16_UNORM
     41: 4,   # R32_FLOAT
     42: 4,   # R32_UINT
     49: 2,   # R8G8_UNORM
@@ -80,8 +91,12 @@ BPP = {
     55: 2,   # D16_UNORM
     56: 2,   # R16_UNORM
     57: 2,   # R16_UINT
+    60: 1,   # R8_TYPELESS
     61: 1,   # R8_UNORM
     62: 1,   # R8_UINT
+    87: 4,   # B8G8R8A8_UNORM
+    90: 4,   # B8G8R8A8_TYPELESS
+    91: 4,   # B8G8R8A8_UNORM_SRGB
 }
 
 # Fixed, cross-project comparable palettes (RGB 0..255). Never auto-stretched.
@@ -141,10 +156,15 @@ _EMA_FLOAT_KEYS = (
     'vrs_coarse_pct', 'trans_cov_pct', 'vel_p50_px', 'vel_p99_px',
     'center_z_m', 'center_px_per_tri', 'z_p1_m', 'z_p50_m', 'z_p99_m',
     'avg_px_per_cluster',
+    # DF UE4 GBuffer KPIs
+    'non_default_lit_pct', 'low_rough_pct', 'metal_pct', 'mid_metal_warn_pct',
+    'pbr_violation_pct', 'mat_ao_mean', 'ssao_mean', 'ssr_cov_pct',
+    'overexposed_pct', 'lum_p50', 'lum_p99', 'dyn_mv_pct', 'shadow_pool_mb',
 )
 _EMA_INT_KEYS = (
     'draws', 'draws_indexed', 'indirect', 'dispatches',
     'shadow_draws', 'prepass_draws', 'opaque_draws', 'trans_draws',
+    'basepass_draws', 'lighting_draws',
     'visible_clusters',
 )
 
@@ -883,7 +903,360 @@ def _dict_digest(obj):
     return json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
-def update_once(max_age=10.0, include_all=False, cap_dir=None, out_dir=None):
+def _decode_ue_slot(ent, cap_dir, gb_ctx=None, ao_ctx=None):
+    """Decode one DF UE4 manifest slot -> ({subkey: PIL.Image}, stats, extra)."""
+    w, h, fmt = int(ent['w']), int(ent['h']), int(ent['fmt'])
+    pitch = int(ent.get('pitch', 0))
+    layers_dumped = int(ent.get('layers_dumped', 1))
+    role = ent.get('role', 'UNKNOWN')
+    bpp = BPP.get(fmt)
+    if bpp is None:
+        return {}, {}, {}
+    p = Path(cap_dir) / ent['file']
+    if not p.is_file():
+        return {}, {}, {}
+    raw = p.read_bytes()
+    layer_rows = _rows_layers(raw, w, h, bpp, pitch, layers=layers_dumped)
+    if layer_rows is None:
+        return {}, {}, {}
+    rows = layer_rows[0]
+
+    if role == 'HZB_DEPTH' and fmt == 54:
+        return df_ue4.decode_hzb_depth(rows, w, h)
+    if role == 'GBUFFER_A' and fmt in (23, 24):
+        return df_ue4.decode_gbuffer_a(rows, w, h)
+    if role == 'GBUFFER_B' and fmt in (27, 28, 29):
+        return df_ue4.decode_gbuffer_b(rows, w, h)
+    if role == 'GBUFFER_C' and fmt in (27, 28, 29):
+        return df_ue4.decode_gbuffer_c(rows, w, h, gb_ctx=gb_ctx)
+    if role == 'GBUFFER_D' and fmt in (87, 90, 91, 27, 28, 29):
+        return df_ue4.decode_gbuffer_d(rows, w, h, fmt, ao_ctx=ao_ctx)
+    if role == 'GBUFFER_E' and fmt in (87, 90, 91, 27, 28, 29):
+        return df_ue4.decode_gbuffer_e(rows, w, h, fmt)
+    if role == 'SCENE_COLOR' and fmt in (10, 26):
+        return df_ue4.decode_scene_color_ev(rows, w, h, fmt)
+    if role == 'SHADOW_MASK' and fmt in (87, 90, 91, 27, 28, 29):
+        return df_ue4.decode_shadow_mask(rows, w, h, fmt)
+    if role == 'SSAO' and fmt in (60, 61):
+        return df_ue4.decode_ssao(rows, w, h)
+    if role == 'SSR' and fmt == 10:
+        return df_ue4.decode_ssr(rows, w, h)
+    if role == 'VELOCITY_BASE' and fmt == 11:
+        return df_ue4.decode_velocity_basepass(rows, w, h)
+    if role == 'VELOCITY_COMB' and fmt == 34:
+        return df_ue4.decode_velocity_combined(rows, w, h)
+    if role == 'SEP_TRANS' and fmt == 10:
+        return df_ue4.decode_sep_translucency(rows, w, h)
+    return {}, {}, {}
+
+
+def _update_once_df_ue4(man, perf_raw, cap_base, out_base, manifest_path, state_path, max_age, include_all):
+    cap_key = str(cap_base.resolve())
+    now0 = time.time()
+    raw_slots = man.get('slots') or []
+    active_cache_keys = set()
+    gb_ctx = None
+    gb_ctx_sig = None
+    ao_ctx = None
+    ao_ctx_sig = None
+    decoded_list = []
+
+    role_order = {'GBUFFER_B': 0, 'GBUFFER_C': 1, 'GBUFFER_D': 2}
+    ordered_slots = sorted(raw_slots, key=lambda e: role_order.get(e.get('role', ''), 10))
+    for ent in ordered_slots:
+        role = ent.get('role', 'UNKNOWN')
+        if not include_all and role not in df_ue4.CORE_ROLES:
+            continue
+        p = cap_base / ent.get('file', '')
+        try:
+            st_stat = p.stat()
+            if max_age is not None and (now0 - st_stat.st_mtime) > max_age:
+                continue
+        except OSError:
+            continue
+
+        s = int(ent['slot'])
+        w, h, fmt = int(ent['w']), int(ent['h']), int(ent['fmt'])
+        layers_dumped = int(ent.get('layers_dumped', 1))
+        ck = (cap_key, 'ue4', s)
+        active_cache_keys.add(ck)
+        dep_sig = gb_ctx_sig if role == 'GBUFFER_C' else (ao_ctx_sig if role == 'GBUFFER_D' else None)
+        sig = (st_stat.st_mtime_ns, st_stat.st_size, w, h, fmt, layers_dumped, dep_sig)
+
+        cached = _SLOT_CACHE.get(ck)
+        if cached is not None and cached['sig'] == sig:
+            rec = dict(cached['rec'])
+            rec['present'] = int(ent.get('present', rec['present']))
+            rec['frame'] = int(ent.get('frame', rec['frame']))
+            rec['barrier_hits'] = int(ent.get('barrier_hits', rec['barrier_hits']))
+            rec['barrier_order'] = int(ent.get('barrier_order', rec['barrier_order']))
+            if all((out_base / fn).is_file() for fn in rec['files'].values()):
+                if role == 'GBUFFER_B' and 'sm_id' in cached['extra']:
+                    gb_ctx = cached['extra']
+                    gb_ctx_sig = (s, st_stat.st_mtime_ns)
+                elif role == 'GBUFFER_C' and 'mat_ao' in cached['extra']:
+                    ao_ctx = cached['extra']['mat_ao']
+                    ao_ctx_sig = (s, st_stat.st_mtime_ns)
+                decoded_list.append(rec)
+                continue
+
+        try:
+            imgs, stats, extra = _decode_ue_slot(ent, cap_base, gb_ctx=gb_ctx, ao_ctx=ao_ctx)
+        except (PermissionError, OSError):
+            continue
+        if not imgs:
+            continue
+        if role == 'GBUFFER_B' and 'sm_id' in extra:
+            gb_ctx = extra
+            gb_ctx_sig = (s, st_stat.st_mtime_ns)
+        elif role == 'GBUFFER_C' and 'mat_ao' in extra:
+            ao_ctx = extra['mat_ao']
+            ao_ctx_sig = (s, st_stat.st_mtime_ns)
+
+        rec = {
+            'slot': s, 'role': role, 'res': ent.get('res', 0),
+            'format': fmt, 'samples': int(ent.get('samples', 1)),
+            'layers_dumped': layers_dumped, 'w': w, 'h': h,
+            'present': int(ent.get('present', 0)), 'frame': int(ent.get('frame', 0)),
+            'barrier_hits': int(ent.get('barrier_hits', 0)),
+            'barrier_order': int(ent.get('barrier_order', 0)),
+            'rtv_sig': ent.get('rtv_sig', ''), 'mtime': int(st_stat.st_mtime),
+            'stats': stats, 'files': {},
+        }
+        for subk, im in imgs.items():
+            fn = f'live_ue_{role.lower()}_{subk}_s{s:02d}.png'
+            _save_png(im, out_base, fn)
+            rec['files'][subk] = fn
+        if 'main' in rec['files']:
+            rec['file'] = rec['files']['main']
+        _SLOT_CACHE[ck] = {'sig': sig, 'rec': rec, 'extra': extra}
+        decoded_list.append(rec)
+
+    for k in [k for k in list(_SLOT_CACHE.keys()) if k[0] == cap_key and len(k) == 3 and k not in active_cache_keys]:
+        _SLOT_CACHE.pop(k, None)
+
+    if not decoded_list and not perf_raw:
+        return False
+
+    hzb = _pick_best_sticky(cap_key, decoded_list, 'HZB_DEPTH',
+                            key_fn=lambda c: (c['stats'].get('valid_pct', 0), c['present']))
+    gba = _pick_best_sticky(cap_key, decoded_list, 'GBUFFER_A')
+    gbb = _pick_best_sticky(cap_key, decoded_list, 'GBUFFER_B')
+    gbc = _pick_best_sticky(cap_key, decoded_list, 'GBUFFER_C')
+    gbd = _pick_best_sticky(cap_key, decoded_list, 'GBUFFER_D')
+    gbe = _pick_best_sticky(cap_key, decoded_list, 'GBUFFER_E')
+    sc = _pick_best_sticky(cap_key, decoded_list, 'SCENE_COLOR')
+    smask = _pick_best_sticky(cap_key, decoded_list, 'SHADOW_MASK')
+    ssao = _pick_best_sticky(cap_key, decoded_list, 'SSAO')
+    ssr = _pick_best_sticky(cap_key, decoded_list, 'SSR')
+    vcomb = _pick_best_sticky(cap_key, decoded_list, 'VELOCITY_COMB')
+    vbase = _pick_best_sticky(cap_key, decoded_list, 'VELOCITY_BASE')
+    strans = _pick_best_sticky(cap_key, decoded_list, 'SEP_TRANS',
+                               key_fn=lambda c: (c['stats'].get('trans_cov_pct', 0), c['present']))
+
+    fw = int(man.get('full_w', 0) or perf_raw.get('full_w', 0))
+    fh = int(man.get('full_h', 0) or perf_raw.get('full_h', 0))
+    ow = int(man.get('out_w', 0) or perf_raw.get('out_w', 0))
+    oh = int(man.get('out_h', 0) or perf_raw.get('out_h', 0))
+    merged_raw = dict(perf_raw)
+    merged_raw.setdefault('full_w', fw)
+    merged_raw.setdefault('full_h', fh)
+    merged_raw.setdefault('out_w', ow)
+    merged_raw.setdefault('out_h', oh)
+    if ow and fw and not merged_raw.get('upscale_pct'):
+        merged_raw['upscale_pct'] = round(100.0 * fw / ow, 1)
+    if ow and oh and fw and fh:
+        merged_raw['pixel_ratio_pct'] = round(100.0 * (fw * fh) / max(ow * oh, 1), 1)
+    if 'shadow_pool_mb' not in merged_raw:
+        merged_raw['shadow_pool_mb'] = round(sum(float(r.get('mb', 0.0)) for r in (merged_raw.get('rt_top') or []) if r.get('depth')), 2)
+
+    if hzb:
+        st = hzb['stats']
+        merged_raw.update({'z_p1_m': st.get('z_p1_m', 0.0), 'z_p50_m': st.get('z_p50_m', 0.0), 'z_p99_m': st.get('z_p99_m', 0.0)})
+    if gbb:
+        st = gbb['stats']
+        merged_raw.update({
+            'non_default_lit_pct': st.get('non_default_lit_pct', 0.0),
+            'low_rough_pct': st.get('low_rough_pct', 0.0),
+            'metal_pct': st.get('metal_pct', 0.0),
+            'mid_metal_warn_pct': st.get('mid_metal_warn_pct', 0.0),
+        })
+    if gbc:
+        st = gbc['stats']
+        merged_raw.update({
+            'pbr_violation_pct': st.get('pbr_violation_pct', 0.0),
+            'mat_ao_mean': st.get('mat_ao_mean', 0.0),
+        })
+    if sc:
+        st = sc['stats']
+        merged_raw.update({
+            'lum_p50': st.get('lum_p50', 0.0),
+            'lum_p99': st.get('lum_p99', 0.0),
+            'overexposed_pct': st.get('overexposed_pct', 0.0),
+        })
+    if ssao:
+        merged_raw['ssao_mean'] = ssao['stats'].get('ssao_mean', 0.0)
+    if ssr:
+        merged_raw['ssr_cov_pct'] = ssr['stats'].get('ssr_cov_pct', 0.0)
+    if vbase:
+        merged_raw['dyn_mv_pct'] = vbase['stats'].get('dyn_mv_pct', 0.0)
+    vpick = vcomb or vbase
+    if vpick:
+        merged_raw.update({
+            'vel_p50_px': vpick['stats'].get('vel_p50_px', 0.0),
+            'vel_p99_px': vpick['stats'].get('vel_p99_px', 0.0),
+        })
+    if strans:
+        merged_raw['trans_cov_pct'] = strans['stats'].get('trans_cov_pct', 0.0)
+
+    merged_perf = _smooth_kpis(cap_key, int(man.get('present', 0)), merged_raw, alpha=0.25)
+    items = {}
+
+    def put_item(item_id, rec, file_key, title, note, status='真实捕获'):
+        fn = rec['files'].get(file_key) or rec.get('file')
+        if not fn:
+            return
+        items[str(item_id)] = {
+            'file': fn, 'slot': rec['slot'], 'role': rec['role'],
+            'format': rec['format'], 'samples': rec['samples'],
+            'w': rec['w'], 'h': rec['h'], 'present': rec['present'],
+            'frame': rec['frame'], 'stats': rec['stats'],
+            'title': title, 'note': note, 'status': status,
+        }
+
+    if hzb:
+        put_item(1, hzb, 'main', 'G1 线性深度 (HZB)',
+                 f"valid={hzb['stats'].get('valid_pct',0)}% · {merged_perf.get('z_p1_m',0)}m~{merged_perf.get('z_p99_m',0)}m (p50={merged_perf.get('z_p50_m',0)}m)")
+    if gba:
+        put_item(2, gba, 'main', 'G2 世界法线 (GBufferA Oct10)',
+                 f"有效={gba['stats'].get('nz_pct',0)}% · 10+10b八面体反解 · B标志={gba['stats'].get('packed_b_flag_pct',0)}%")
+    if gbc:
+        put_item(3, gbc, 'main', 'G3 基础色 (GBufferC sRGB)',
+                 f"有效={gbc['stats'].get('nz_pct',0)}% · 材质AO均值={merged_perf.get('mat_ao_mean',0)}")
+        put_item(7, gbc, 'b3_pbr', 'B3 PBR 能量合规检查',
+                 f"违规={merged_perf.get('pbr_violation_pct',0)}% (暗{gbc['stats'].get('too_dark_pct',0)}% 亮{gbc['stats'].get('too_bright_pct',0)}% 暗金{gbc['stats'].get('dark_metal_pct',0)}%)",
+                 status='真实捕获(分析)')
+    if gbb:
+        tm = gbb['stats'].get('top_models') or {}
+        tm_txt = ' '.join(f'{k}:{v}%' for k, v in list(tm.items())[:3])
+        put_item(4, gbb, 'g4_shading', 'G4 着色模型 (ShadingModel)',
+                 f"非DefaultLit={merged_perf.get('non_default_lit_pct',0)}% · {tm_txt}")
+        put_item(5, gbb, 'b1_roughness', 'B1 粗糙度 (Roughness)',
+                 f"均值={gbb['stats'].get('rough_mean',0)} · 低粗糙(<0.25)={merged_perf.get('low_rough_pct',0)}%")
+        put_item(6, gbb, 'b2_metallic', 'B2 金属度与高光',
+                 f"金属={merged_perf.get('metal_pct',0)}% · 非二值告警={merged_perf.get('mid_metal_warn_pct',0)}% · 非0.5高光={gbb['stats'].get('spec_non05_pct',0)}%")
+    if gbd:
+        put_item(8, gbd, 'main', 'B4 材质数据 D / 材质 AO',
+                 f"CustomData非零={gbd['stats'].get('nz_pct',0)}% · 材质AO均值={gbd['stats'].get('mat_ao_mean', merged_perf.get('mat_ao_mean',0))}")
+    if sc:
+        put_item(9, sc, 'main', 'L1 场景亮度与曝光 (EV)',
+                 f"p50={merged_perf.get('lum_p50',0)} · p99={merged_perf.get('lum_p99',0)} · 过曝(>8)={merged_perf.get('overexposed_pct',0)}%")
+    if smask or perf_raw:
+        card_fn = 'live_ue_l2_shadow_card.png'
+        sm_sig = (smask['file'] if smask else '', smask['present'] if smask else 0,
+                  round(float(merged_perf.get('shadow_pool_mb', 0.0)), 1),
+                  int(merged_perf.get('shadow_draws', 0)))
+        sm_ck = (str(out_base.resolve()), card_fn)
+        if _CARD_CACHE.get(sm_ck) != sm_sig or not (out_base / card_fn).is_file():
+            sm_im = Image.open(out_base / smask['file']).convert('RGB') if smask else None
+            card = df_ue4.render_shadow_pool_card(sm_im, merged_perf)
+            _save_png(card, out_base, card_fn)
+            _CARD_CACHE[sm_ck] = sm_sig
+        items['10'] = {
+            'file': card_fn, 'slot': smask['slot'] if smask else -1, 'role': 'SHADOW_MASK',
+            'format': smask['format'] if smask else 90, 'samples': 1, 'w': 960, 'h': 480,
+            'present': int(man.get('present', 0)), 'frame': int(man.get('frame', 0)),
+            'stats': smask['stats'] if smask else {},
+            'title': 'L2 屏幕阴影与图集预算',
+            'note': f"阴影池={merged_perf.get('shadow_pool_mb',0):.1f}MB · shadow_draws={merged_perf.get('shadow_draws',0)}",
+            'status': '真实捕获' if smask else '真实统计',
+        }
+    if ssao:
+        put_item(11, ssao, 'main', 'L3 环境光遮蔽 (SSAO)',
+                 f"均值={merged_perf.get('ssao_mean',0)} · 暗区(<0.5)={ssao['stats'].get('dark_pct',0)}%")
+    if ssr:
+        put_item(12, ssr, 'main', 'L4 屏幕空间反射 (SSR)',
+                 f"覆盖率={merged_perf.get('ssr_cov_pct',0)}% · 均值权重={ssr['stats'].get('ssr_mean_alpha',0)}")
+    if vpick:
+        src_lbl = '合并速度' if vcomb else 'BasePass动态速度'
+        put_item(13, vpick, 'main', f'T1 运动矢量 ({src_lbl})',
+                 f"p50={merged_perf.get('vel_p50_px',0)}px · p99={merged_perf.get('vel_p99_px',0)}px · 动态占比={merged_perf.get('dyn_mv_pct',0)}%")
+    if strans:
+        put_item(14, strans, 'main', 'T2 独立半透明覆盖',
+                 f"覆盖率={merged_perf.get('trans_cov_pct',0)}% · trans_draws={merged_perf.get('trans_draws',0)}")
+    if gbe:
+        put_item(17, gbe, 'main', 'GBufferE 预计算阴影 / Volume GI (参考)',
+                 f"GI因子均值={gbe['stats'].get('gi_factor_mean',0)} · 非零={gbe['stats'].get('nz_pct',0)}%")
+
+    # T3: Resolution Scaling & Per-Stage Pass Budget card
+    t3_fn = 'live_ue_t3_pass_budget.png'
+    t3_sig = _dict_digest({
+        'fw': fw, 'fh': fh, 'ow': ow, 'oh': oh,
+        'fms': round(float(merged_perf.get('frame_ms', 0.0)), 1),
+        'sd': merged_perf.get('shadow_draws', 0), 'pd': merged_perf.get('prepass_draws', 0),
+        'bd': merged_perf.get('basepass_draws', merged_perf.get('opaque_draws', 0)),
+        'ld': merged_perf.get('lighting_draws', 0), 'td': merged_perf.get('trans_draws', 0),
+        'dp': merged_perf.get('dispatches', 0),
+        'pbr': round(float(merged_perf.get('pbr_violation_pct', 0.0)), 1),
+        'lr': round(float(merged_perf.get('low_rough_pct', 0.0)), 1),
+    })
+    t3_ck = (str(out_base.resolve()), t3_fn)
+    if _CARD_CACHE.get(t3_ck) != t3_sig or not (out_base / t3_fn).is_file():
+        t3_im = df_ue4.render_pass_budget_card(merged_perf, fw, fh)
+        _save_png(t3_im, out_base, t3_fn)
+        _CARD_CACHE[t3_ck] = t3_sig
+    items['15'] = {
+        'file': t3_fn, 'slot': -1, 'role': 'PASS_BUDGET', 'format': 0, 'samples': 1,
+        'w': 960, 'h': 480, 'present': int(man.get('present', 0)),
+        'frame': int(man.get('frame', 0)), 'stats': {},
+        'title': 'T3 渲染缩放与 Pass 预算',
+        'note': f"{fw}x{fh}({merged_perf.get('upscale_pct',0):.1f}%) · BasePass={merged_perf.get('basepass_draws', merged_perf.get('opaque_draws',0))} · Light={merged_perf.get('lighting_draws',0)}",
+        'status': '真实统计',
+    }
+
+    # T4: UE4 RT & 3D Volume VRAM Ledger card
+    t4_fn = 'live_ue_t4_rt_ledger.png'
+    t4_sig = _dict_digest({
+        'fw': fw, 'fh': fh, 'ow': ow, 'oh': oh,
+        'rt_mb': merged_perf.get('rt_vram_mb', 0), 'sh_mb': merged_perf.get('shadow_pool_mb', 0),
+        'p3d_mb': merged_perf.get('probe_3d_vram_mb', 0),
+        'rt_top': merged_perf.get('rt_top', []), 'vol_3d_top': merged_perf.get('vol_3d_top', []),
+    })
+    t4_ck = (str(out_base.resolve()), t4_fn)
+    if _CARD_CACHE.get(t4_ck) != t4_sig or not (out_base / t4_fn).is_file():
+        t4_im = df_ue4.render_rt_ledger_ue(merged_perf, fw, fh)
+        _save_png(t4_im, out_base, t4_fn)
+        _CARD_CACHE[t4_ck] = t4_sig
+    items['16'] = {
+        'file': t4_fn, 'slot': -1, 'role': 'RT_LEDGER', 'format': 0, 'samples': 1,
+        'w': 960, 'h': 480, 'present': int(man.get('present', 0)),
+        'frame': int(man.get('frame', 0)), 'stats': {},
+        'title': 'T4 RT 与 3D 显存账本',
+        'note': f"{merged_perf.get('rt_count',0)}张RT({merged_perf.get('rt_vram_mb',0):.1f}MB) · 阴影池{merged_perf.get('shadow_pool_mb',0):.1f}MB",
+        'status': '真实统计',
+    }
+
+    done_ts = time.time()
+    state = {
+        'profile': 'df_ue4',
+        'source': df_ue4.SOURCE_TAG,
+        'updated': done_ts,
+        'manifest_mtime': manifest_path.stat().st_mtime if manifest_path.is_file() else done_ts,
+        'addon_present': int(man.get('present', 0)),
+        'addon_frame': int(man.get('frame', 0)),
+        'full_w': fw, 'full_h': fh, 'out_w': ow, 'out_h': oh,
+        'active_slots': [c['slot'] for c in decoded_list],
+        'roles': sorted({c['role'] for c in decoded_list}),
+        'perf': merged_perf,
+        'items': items,
+    }
+    tmp = state_path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding='utf8')
+    tmp.replace(state_path)
+    return True
+
+
+def update_once(max_age=10.0, include_all=False, cap_dir=None, out_dir=None, profile=None):
     global _TICK
     _TICK += 1
     cap_base = Path(cap_dir) if cap_dir is not None else CAP
@@ -910,6 +1283,10 @@ def update_once(max_age=10.0, include_all=False, cap_dir=None, out_dir=None):
             perf_raw = json.loads(perf_path.read_text(encoding='utf8'))
         except Exception:
             perf_raw = {}
+
+    prof_name = profiles.detect_manifest_profile(man, explicit=profile)
+    if prof_name == 'df_ue4':
+        return _update_once_df_ue4(man, perf_raw, cap_base, out_base, manifest_path, state_path, max_age, include_all)
 
     raw_slots = man.get('slots') or []
     active_cache_keys = set()
@@ -1193,6 +1570,7 @@ def update_once(max_age=10.0, include_all=False, cap_dir=None, out_dir=None):
 
     done_ts = time.time()
     state = {
+        'profile': 'cod_iw9',
         'source': 'RESHADE_LIVE_V4_PERF',
         'updated': done_ts,
         'manifest_mtime': manifest_path.stat().st_mtime if manifest_path.is_file() else done_ts,

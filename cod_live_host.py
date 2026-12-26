@@ -9,6 +9,7 @@ import argparse
 import ctypes
 from ctypes import wintypes
 import hashlib
+import os
 import sys
 import threading
 import time
@@ -74,10 +75,25 @@ def _proc_name(pid):
     return name
 
 
+TARGET_PROCS = (
+    'deltaforceclient-win64-shipping.exe',
+    'bhdclient-win64-shipping.exe',
+    'cod.exe',
+    'sp26-cod.exe',
+)
+
+
+def _allowed_procs():
+    env = os.environ.get('F8_TARGET_EXES', '').strip()
+    if env:
+        return tuple(p.strip().lower() for p in env.split(',') if p.strip())
+    return TARGET_PROCS
+
+
 def find_cod_window():
-    """Largest visible top-level window owned by cod.exe / sp26-cod.exe.
-    (The game inserts zero-width spaces in its title, so match by process.)"""
+    """Largest visible top-level window owned by target game (Delta Force / BHD / COD HQ)."""
     found = []
+    allowed = _allowed_procs()
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _):
@@ -92,7 +108,7 @@ def find_cod_window():
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if _proc_name(pid.value) not in ('cod.exe', 'sp26-cod.exe'):
+        if _proc_name(pid.value) not in allowed:
             return True
         n = user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(n + 1)
