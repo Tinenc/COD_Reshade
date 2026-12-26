@@ -1,7 +1,7 @@
 """Engine profile registry for F8 Live Diagnostic Workbench.
 
 Supports:
-  - 'df_ue4'  (default on feat/df-ue-gbuffer-f8): Delta Force / UE4 Deferred GBuffer & Perf
+  - 'df_ue4'  (default): Delta Force / UE4 Deferred GBuffer & Perf
   - 'cod_iw9' (preserved for regression & cross-engine use): COD HQ / IW9 Forward+ VBR
 """
 import os
