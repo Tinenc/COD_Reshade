@@ -77,12 +77,18 @@ def main():
             assert proc.poll() is None, f'{name} exited unexpectedly'
         print('[PASS] 3. All 3 F8 preview services alive (WORKER + HOST + OVERLAY)')
 
-        # Verify all 16 live performance cards light up
-        app._update_channel_cards()
-        pump(root, 0.3)
-        for cid, cname, _ in gui.CORE_CHANNELS:
-            st_txt = app.ch_cards[cid][0].cget('text')
-            assert '真实' in st_txt, f'Channel {cid} ({cname}) not live: {st_txt}'
+        # Verify all 16 live performance cards light up (wait for worker state write)
+        deadline = time.monotonic() + 20.0
+        not_live = []
+        while time.monotonic() < deadline:
+            app._update_channel_cards()
+            pump(root, 0.3)
+            not_live = [f'{cid} {cname}={app.ch_cards[cid][0].cget("text")}'
+                        for cid, cname, _ in gui.CORE_CHANNELS
+                        if '真实' not in app.ch_cards[cid][0].cget('text')]
+            if not not_live:
+                break
+        assert not not_live, f'Channels not live after 20s: {not_live}'
         print('[PASS] 4. All 16 live performance monitor cards lit up with verified metrics')
 
         # Stop stack & restore mock game dir
@@ -106,7 +112,6 @@ def main():
             pass
         shutil.rmtree(tmp_game, ignore_errors=True)
         shutil.rmtree(tmp_cap, ignore_errors=True)
-        shutil.rmtree(ROOT / 'output', ignore_errors=True)
 
 
 if __name__ == '__main__':

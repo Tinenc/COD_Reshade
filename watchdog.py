@@ -37,13 +37,23 @@ LOG = OUT / 'watchdog.log'
 LAB = ROOT / 'lab' / 'MeshLabLocal.exe'
 REPLAY = ROOT / 'build' / 'ReplayLocal.exe'
 HQ_DIR = Path(r'C:\Program Files (x86)\Steam\steamapps\common\Call of Duty HQ')
+DF_DIR = Path(r'F:\WeGameApps\rail_apps\DeltaForce(2001918)\DeltaForce\Binaries\Win64')
+BHD_DIR = Path(r'F:\WeGameApps\rail_apps\DeltaForce(2001918)\BlackHawkDown\BHD\Binaries\Win64')
 
-GAME_LABELS = {'hq', 'sp26'}
+GAME_LABELS = {'hq', 'sp26', 'df', 'bhd'}
 
 TARGETS = {
     'replay': dict(exe=REPLAY, title='', reporters=[], errors=[], **{'class': 'ReplayLocal'}),
     'lab': dict(exe=LAB, title='Mesh Lab', reporters=[], errors=['mesh lab failure'],
                 **{'class': 'LocalMeshWindow'}),
+    'df': dict(exe=DF_DIR / 'DeltaForceClient-Win64-Shipping.exe', title='', class_='',
+               reporters=['CrashReportClient.exe', 'bugreport.exe'],
+               errors=['fatal error', 'unreal engine crash', 'ue4-deltaforce', 'directx error',
+                       '0x887a0005', 'device_removed', 'dxgi_error_device_hung', 'gpu crashed']),
+    'bhd': dict(exe=BHD_DIR / 'BHDClient-Win64-Shipping.exe', title='', class_='',
+                reporters=['CrashReportClient.exe'],
+                errors=['fatal error', 'unreal engine crash', 'directx error',
+                        '0x887a0005', 'device_removed', 'dxgi_error_device_hung', 'gpu crashed']),
     'hq': dict(exe=HQ_DIR / 'cod.exe', title='', class_='', reporters=[
         'codCrashHandler.exe', 'bootstrapperCrashHandler.exe'],
         errors=['call of duty crash', '使命召唤错误', 'directx 错误', 'directx error',

@@ -1,9 +1,9 @@
-# COD HQ · F8 实时性能诊断工作台 (v4)
+# DF UE4 / COD HQ · F8 实时 GBuffer 与性能诊断工作台
 
-面向 **TA / 引擎程序员** 的《使命召唤 HQ》（IW 9.0）实时渲染管线性能诊断工具。基于 `COD_RDC_cod_frame5081.rdc` DXIL 反汇编实证，提供 **4 组 × 4 项 = 16 项固定物理标尺诊断视图**、逐像素透明游戏内叠加层、`P` 键锁帧与 **`F10` 单文件离线可分享 HTML 报告直存桌面**。
+> **当前分支（`feat/df-ue-gbuffer-f8`）**：基于 `wegame_2026.12.23_20.31.44_frame27288.rdc` 与 `DF-Wen4.rdc` 的 Bread AI + DXIL 实证，默认面向 **《三角洲行动》虚幻引擎 4 定制延迟渲染管线**，提供 **4 组 × 4 项 = 16+1 项实时 GBuffer 与渲染/性能诊断视图**（`DfLive.addon64 v1.0`），同时通过 `profiles/` 完整保留 COD HQ（IW 9.0）兼容模式。
 
-- **完整实现与 Buffer 全解**：[docs/f8/COD_F8_Architecture_and_Design.md](docs/f8/COD_F8_Architecture_and_Design.md)
-- **DXIL 实证位布局规范**：[docs/f8/COD_Perf_Buffer_Spec.md](docs/f8/COD_Perf_Buffer_Spec.md)
+- **DF UE4 GBuffer 实证规范**：[docs/f8/DF_UE_GBuffer_Spec.md](docs/f8/DF_UE_GBuffer_Spec.md)
+- **F8 架构与零卡顿工程说明**：[docs/f8/COD_F8_Architecture_and_Design.md](docs/f8/COD_F8_Architecture_and_Design.md)
 - **界面交互原型说明**：[docs/f8/README.md](docs/f8/README.md)
 
 ---

@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 from studio_preview import f8_channels
+import profiles
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_STATE = ROOT / 'output' / 'cod_hq_live' / 'live_buffers' / 'state.json'
@@ -125,18 +126,27 @@ def _fmt_stat_pills(stats: dict) -> list:
     return pills[:8]
 
 
-def _group_for_item(item_id: int) -> str:
-    for gi, grp in enumerate(f8_channels.GROUPS):
+def _group_for_item(item_id: int, prof=None) -> str:
+    p = prof or f8_channels.active_profile()
+    for gi, grp in enumerate(p.GROUPS):
         if item_id in grp:
-            return f8_channels.GROUP_KEYS[gi]
+            return p.GROUP_KEYS[gi]
     return 'REF'
 
 
-def _group_label(item_id: int) -> str:
-    for gi, grp in enumerate(f8_channels.GROUPS):
+def _group_label(item_id: int, prof=None) -> str:
+    p = prof or f8_channels.active_profile()
+    for gi, grp in enumerate(p.GROUPS):
         if item_id in grp:
-            return f'{f8_channels.GROUP_KEYS[gi]} · {f8_channels.GROUP_NAMES[gi]}'
+            return f'{p.GROUP_KEYS[gi]} · {p.GROUP_NAMES[gi]}'
     return '参考视图'
+
+
+def _profile_for_state(st: dict):
+    pname = st.get('profile')
+    if not pname:
+        pname = 'df_ue4' if st.get('source') == 'RESHADE_LIVE_DF_UE4_GBUFFER' else 'cod_iw9'
+    return profiles.get_profile(pname)
 
 
 def _safe_json_for_script(obj) -> str:
@@ -149,18 +159,20 @@ def _num_val(perf: dict, key: str, default=0):
 
 
 def build_html_report(st: dict, st_dir: Path, exported_at: str, stamp: str) -> str:
+    prof = _profile_for_state(st)
+    is_ue = (prof.NAME == 'df_ue4')
     perf = dict(st.get('perf') or {})
     items_raw = st.get('items') or {}
 
-    view_ids = list(f8_channels.ORDER)
+    view_ids = list(prof.ORDER)
     if '17' in items_raw:
         view_ids.append(17)
 
     report_items = []
     for iid in view_ids:
         ent = items_raw.get(str(iid))
-        if iid in f8_channels.ITEMS:
-            meta = f8_channels.ITEMS[iid]
+        if iid in prof.ITEMS:
+            meta = prof.ITEMS[iid]
             num = meta['num']
             name = meta['name']
             english = meta['english']
@@ -168,12 +180,13 @@ def build_html_report(st: dict, st_dir: Path, exported_at: str, stamp: str) -> s
             question = meta.get('question', '')
             legend = meta.get('legend', '')
         else:
-            num = '06B'
-            name = 'GTAO 弯曲法线 (参考)'
-            english = 'GTAO Bent Normal'
-            units = 'Oct16'
-            question = '高 16 位八面体 Bent Normal 与几何朝向是否一致？'
-            legend = '法线方向映射到 RGB'
+            meta17 = prof.REF_ITEM_17
+            num = meta17['num']
+            name = meta17['name']
+            english = meta17['english']
+            units = meta17['units']
+            question = meta17.get('question', '')
+            legend = meta17.get('legend', '')
 
         if ent and ent.get('file'):
             img_path = Path(st_dir) / ent['file']
@@ -201,14 +214,14 @@ def build_html_report(st: dict, st_dir: Path, exported_at: str, stamp: str) -> s
         report_items.append({
             'id': iid,
             'num': num,
-            'group': _group_for_item(iid),
-            'group_label': _group_label(iid),
+            'group': _group_for_item(iid, prof),
+            'group_label': _group_label(iid, prof),
             'name': name,
             'english': english,
             'units': units,
             'question': question,
             'legend': legend,
-            'ue': UE_COUNTERPARTS.get(iid, ''),
+            'ue': prof.UE_COUNTERPARTS.get(iid, ''),
             'status': status,
             'note': note,
             'w': w,
@@ -250,13 +263,14 @@ def build_html_report(st: dict, st_dir: Path, exported_at: str, stamp: str) -> s
     vp50 = float(_num_val(perf, 'vel_p50_px', 0.0))
     vp99 = float(_num_val(perf, 'vel_p99_px', 0.0))
 
-    source = str(st.get('source', 'RESHADE_LIVE_V4_PERF'))
+    source = str(st.get('source', prof.SOURCE_TAG))
     addon_frame = int(st.get('addon_frame', 0) or 0)
     addon_present = int(st.get('addon_present', 0) or 0)
+    active_meta = prof.METRIC_META if is_ue else METRIC_META
 
     metric_rows = [
         {'metric': k, 'value': perf.get(k, ''), 'unit': u, 'note': n}
-        for k, u, n in METRIC_META
+        for k, u, n in active_meta
     ]
 
     # Build HTML cards
@@ -356,8 +370,44 @@ def build_html_report(st: dict, st_dir: Path, exported_at: str, stamp: str) -> s
     }
     embedded_json = _safe_json_for_script(export_payload)
 
-    title_txt = f'COD HQ F8 性能诊断报告 · {stamp}'
+    title_txt = f'{prof.DISPLAY_NAME} F8 实时诊断报告 · {stamp}'
     cap_count = sum(1 for it in report_items if it['img'])
+
+    if is_ue:
+        pbr_v = float(_num_val(perf, 'pbr_violation_pct', 0.0))
+        non_dl = float(_num_val(perf, 'non_default_lit_pct', 0.0))
+        low_r = float(_num_val(perf, 'low_rough_pct', 0.0))
+        ssr_c = float(_num_val(perf, 'ssr_cov_pct', 0.0))
+        sh_mb = float(_num_val(perf, 'shadow_pool_mb', 0.0))
+        ssao_m = float(_num_val(perf, 'ssao_mean', 0.0))
+        kpi5_html = (
+            f'<div class="kpi"><div class="k-lbl">PBR 违规与高开销模型</div>'
+            f'<div class="k-val mono">{pbr_v:.1f}%</div>'
+            f'<div class="k-sub">非DefaultLit {non_dl:.1f}% · 低粗糙 {low_r:.1f}%</div></div>'
+        )
+        kpi6_html = (
+            f'<div class="kpi"><div class="k-lbl">阴影池 / SSAO / SSR / MV</div>'
+            f'<div class="k-val mono">{sh_mb:.0f} MB / {ssr_c:.1f}%</div>'
+            f'<div class="k-sub">SSAO {ssao_m:.2f} · 半透明 {tcov:.1f}% · MV p99={vp99:.2f}px</div></div>'
+        )
+        draw_sub = f'S:{sd} · Pre:{pd} · BP:{int(_num_val(perf, "basepass_draws", od))} · Lt:{int(_num_val(perf, "lighting_draws", 0))} · Trn:{td}'
+    else:
+        kpi5_html = (
+            f'<div class="kpi"><div class="k-lbl">微三角与 Cluster</div>'
+            f'<div class="k-val mono">{mt:.1f}%</div>'
+            f'<div class="k-sub">{vc} 个 · {apc:.0f} px/C · Z:{cz:.1f}m</div></div>'
+        )
+        kpi6_html = (
+            f'<div class="kpi"><div class="k-lbl">MSAA / VRS / 运动矢量</div>'
+            f'<div class="k-val mono">{me:.1f}% / {vrs:.1f}%</div>'
+            f'<div class="k-sub">半透明 {tcov:.1f}% · MV p50={vp50:.2f} / p99={vp99:.2f}px</div></div>'
+        )
+        draw_sub = f'S:{sd} · Pre:{pd} · Opq:{od} · Trn:{td}'
+
+    group_tabs_html = ''.join(
+        f'<button class="tab" data-filter="{prof.GROUP_KEYS[gi]}" onclick="setGroup(\'{prof.GROUP_KEYS[gi]}\', this)">{prof.GROUP_KEYS[gi]} · {html.escape(prof.GROUP_NAMES[gi], quote=True)}</button>'
+        for gi in range(len(prof.GROUPS))
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -534,7 +584,7 @@ def build_html_report(st: dict, st_dir: Path, exported_at: str, stamp: str) -> s
 <div class="wrap">
   <header class="top">
     <div class="title-block">
-      <h1>COD HQ · F8 性能诊断报告 <span class="mono muted" style="font-size:13px;">{html.escape(stamp, quote=True)}</span></h1>
+      <h1>{html.escape(prof.DISPLAY_NAME, quote=True)} · F8 实时诊断报告 <span class="mono muted" style="font-size:13px;">{html.escape(stamp, quote=True)}</span></h1>
       <div class="sub">导出时间：{html.escape(exported_at, quote=True)} · 数据源：<span class="mono">{html.escape(source, quote=True)}</span> · Present #{addon_present} / Frame #{addon_frame} · 已内嵌 {cap_count} / {len(report_items)} 张缓冲图（单文件离线可分享）</div>
     </div>
     <div class="actions">
@@ -559,32 +609,21 @@ def build_html_report(st: dict, st_dir: Path, exported_at: str, stamp: str) -> s
     <div class="kpi">
       <div class="k-lbl">Draw / Dispatch</div>
       <div class="k-val mono">{draws_total} / {disp}</div>
-      <div class="k-sub">S:{sd} · Pre:{pd} · Opq:{od} · Trn:{td}</div>
+      <div class="k-sub">{draw_sub}</div>
     </div>
     <div class="kpi">
       <div class="k-lbl">RT 与 3D 体积显存</div>
       <div class="k-val mono">{rt_mb:.1f} MB</div>
       <div class="k-sub">{rt_cnt} 张 RT · 3D {p3_cnt} 张 ({p3_mb:.1f} MB)</div>
     </div>
-    <div class="kpi">
-      <div class="k-lbl">微三角与 Cluster</div>
-      <div class="k-val mono">{mt:.1f}%</div>
-      <div class="k-sub">{vc} 个 · {apc:.0f} px/C · Z:{cz:.1f}m</div>
-    </div>
-    <div class="kpi">
-      <div class="k-lbl">MSAA / VRS / 运动矢量</div>
-      <div class="k-val mono">{me:.1f}% / {vrs:.1f}%</div>
-      <div class="k-sub">半透明 {tcov:.1f}% · MV p50={vp50:.2f} / p99={vp99:.2f}px</div>
-    </div>
+    {kpi5_html}
+    {kpi6_html}
   </div>
 
   <div class="toolbar">
     <div class="tabs">
       <button class="tab active" data-filter="ALL" onclick="setGroup('ALL', this)">全部 ({len(report_items)})</button>
-      <button class="tab" data-filter="G" onclick="setGroup('G', this)">G · 几何与LOD</button>
-      <button class="tab" data-filter="B" onclick="setGroup('B', this)">B · 着色负载</button>
-      <button class="tab" data-filter="L" onclick="setGroup('L', this)">L · 光照与Probe</button>
-      <button class="tab" data-filter="4" onclick="setGroup('4', this)">4 · 时序与带宽</button>
+      {group_tabs_html}
     </div>
     <div class="toggles">
       <button id="btn-cols" onclick="toggleCols()">切换 4 列总览</button>
@@ -828,9 +867,10 @@ def export_html_report(state_path=None, out_dir=None, dst_path=None, tag=None) -
         out_file = Path(dst_path)
         out_file.parent.mkdir(parents=True, exist_ok=True)
     else:
+        prof = _profile_for_state(st)
         target_dir = Path(out_dir) if out_dir else default_desktop_dir()
         target_dir.mkdir(parents=True, exist_ok=True)
-        out_file = target_dir / f'COD_HQ_F8_Report_{stamp}.html'
+        out_file = target_dir / f'{prof.REPORT_PREFIX}_{stamp}.html'
     tmp = out_file.with_suffix('.html.tmp')
     tmp.write_text(html_text, encoding='utf-8')
     tmp.replace(out_file)
@@ -880,10 +920,12 @@ def export_snapshot(state_path=None, out_root=None, tag=None) -> Path:
     }
     (dst / 'metrics.json').write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
 
+    prof = _profile_for_state(st)
+    active_meta = prof.METRIC_META if prof.NAME == 'df_ue4' else METRIC_META
     with open(dst / 'metrics.csv', 'w', newline='', encoding='utf-8-sig') as f:
         w = csv.writer(f)
         w.writerow(['metric', 'value', 'unit', 'note'])
-        for key, unit, note in METRIC_META:
+        for key, unit, note in active_meta:
             w.writerow([key, perf.get(key, ''), unit, note])
 
     return dst

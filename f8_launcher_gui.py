@@ -3,10 +3,10 @@
 一键点击「▶ 一键检测、自动补齐并启动游戏」后，按 7 步流水线自动执行：
   Step 1. 检测游戏目录 (cod.exe) 与 Watchdog 监护状态
   Step 2. 检测本地 CodLive.addon64（缺失或源码更新时自动编译）
-  Step 3. 检测游戏目录 ReShade dxgi.dll + ReShade.ini（缺失时自动从 build/f8 补齐）
+  Step 3. 检测游戏目录 ReShade 部署（COD: dxgi.dll 代理；DF: ReShade.ini[ADDON] 双阶段注入）
   Step 4. 检测游戏目录 CodLive.addon64 + CodLive.fx（缺失或版本不一致时自动同步）
-  Step 5. 准备捕获目录并清理旧残留 F8 进程
-  Step 6. 启动 F8 三件套（live_buffers_worker + cod_live_host + cod_overlay）
+  Step 5. 准备捕获目录、stage1 注入目录并清理旧残留 F8 进程
+  Step 6. 启动 F8 三件套 + DF stage-1 注入守望（live_buffers_worker + cod_live_host + cod_overlay + df_inject_watch）
   Step 7. 通过 explorer.exe steam://rungameid/1938090 跨权限拉起 Steam COD HQ 并追踪进程
 """
 import hashlib
@@ -24,21 +24,54 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 import process_singleton
+import profiles
 
 ROOT = Path(__file__).resolve().parent
 SRC_ADDON_CPP = ROOT / 'src' / 'cod_live_addon.cpp'
 BUILD_ADDON = ROOT / 'build' / 'cod_reshade' / 'CodLive.addon64'
 SRC_FX = ROOT / 'src' / 'CodLive.fx'
+SRC_DF_ADDON_CPP = ROOT / 'src' / 'df_live_addon.cpp'
+BUILD_DF_ADDON = ROOT / 'build' / 'df_reshade' / 'DfLive.addon64'
+SRC_DF_FX = ROOT / 'src' / 'DfLive.fx'
 RESHADE_DLL_LOCAL = ROOT / 'build' / 'f8' / 'dxgi.dll'
 RESHADE_ZIP_LOCAL = ROOT / 'build' / 'F8_ReShade.zip'
 STATE_JSON = ROOT / 'output' / 'cod_hq_live' / 'live_buffers' / 'state.json'
+SRC_HOOK_CPP = ROOT / 'src' / 'df_bootstrap_hook.cpp'
+BUILD_HOOK_DLL = ROOT / 'build' / 'df_reshade' / 'DfBootstrapHook64.dll'
+STAGE1_DIR = ROOT / 'build' / 'df_reshade' / 'stage1'
+STAGE1_HOOK_DLL = STAGE1_DIR / 'DfBootstrapHook64.dll'
+STAGE1_RESHADE_DLL = STAGE1_DIR / 'ReShade64.dll'
 
-DEFAULT_GAME_DIRS = [
+DEFAULT_DF_DIRS = [
+    Path(r'F:\WeGameApps\rail_apps\DeltaForce(2001918)\DeltaForce\Binaries\Win64'),
+    Path(r'E:\Delta Force\DeltaForce\Binaries\Win64'),
+    Path(r'F:\WeGameApps\rail_apps\DeltaForce(2001918)\BlackHawkDown\BHD\Binaries\Win64'),
+]
+
+DEFAULT_GAME_DIRS = DEFAULT_DF_DIRS + [
     Path(r'F:\SteamLibrary\steamapps\common\Call of Duty HQ'),
     Path(r'C:\Program Files (x86)\Steam\steamapps\common\Call of Duty HQ'),
     Path(r'D:\SteamLibrary\steamapps\common\Call of Duty HQ'),
     Path(r'E:\SteamLibrary\steamapps\common\Call of Duty HQ'),
 ]
+
+DF_EXES = ('DeltaForceClient-Win64-Shipping.exe', 'BHDClient-Win64-Shipping.exe')
+COD_EXES = ('cod.exe', 'sp26-cod.exe')
+
+RESHADE_INI_DF_TEMPLATE = """[GENERAL]
+EffectSearchPaths=.\\
+TextureSearchPaths=.\\
+PerformanceMode=1
+
+[ADDON]
+AddonPath=.
+
+[INPUT]
+KeyOverlay=0,0,0,0
+
+[OVERLAY]
+TutorialProgress=4
+"""
 
 RESHADE_INI_TEMPLATE = """[GENERAL]
 EffectSearchPaths=.\\
@@ -58,32 +91,15 @@ ShowClock=0
 
 PIPELINE_STEPS = [
     ('env',     '1. 游戏目录 & Watchdog'),
-    ('build',   '2. 编译 CodLive.addon64'),
+    ('build',   '2. 编译 Addon64'),
     ('reshade', '3. ReShade dxgi.dll'),
     ('addon',   '4. 同步 Addon & FX'),
     ('prep',    '5. 捕获目录准备'),
     ('stack',   '6. 启动 F8 预览三件套'),
-    ('game',    '7. 拉起 Steam COD HQ'),
+    ('game',    '7. 追踪 / 启动目标游戏'),
 ]
 
-CORE_CHANNELS = [
-    ('1',  'G1 Cluster LOD',  'VIS_ID+Z'),
-    ('2',  'G2 远景代理/池',  'POOL/FAR'),
-    ('3',  'G3 三角形密度',   '8x8 px/tri'),
-    ('4',  'G4 线性深度',     'FLOATZ m'),
-    ('5',  'B1 VBR 着色队列', 'VBR arr3'),
-    ('6',  'B2 VRS 着色率',   'VRS 1-4x'),
-    ('7',  'B3 MSAA 边缘',    '4x Edge'),
-    ('8',  'B4 前向/半透明',  'FWD MRT2'),
-    ('9',  'L1 Probe/辐照度', 'RT1+3D'),
-    ('10', 'L2 CSM 阴影预算', 'D16/SunVis'),
-    ('11', 'L3 太阳阴影',     'SUNVIS'),
-    ('12', 'L4 GTAO 遮蔽',    'GTAO lo8'),
-    ('13', 'T1 运动矢量',     'MV px'),
-    ('14', 'T2 体积雾 1/4',   'FOG 1/4'),
-    ('15', 'T3 Cluster 粒度', 'Cluster ID'),
-    ('16', 'T4 RT 显存账本',  'VRAM MB'),
-]
+CORE_CHANNELS = profiles.get_profile().LAUNCHER_CHANNELS
 
 BG = '#0F1218'
 CARD = '#171C26'
@@ -105,9 +121,29 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def detect_dir_profile(gdir: Path) -> tuple:
+    """Return (profile_name, exe_name_or_None) for a game directory."""
+    if gdir.is_dir():
+        for ex in DF_EXES:
+            if (gdir / ex).is_file():
+                return 'df_ue4', ex
+        for ex in COD_EXES:
+            if (gdir / ex).is_file():
+                return 'cod_iw9', ex
+    return profiles.active_profile_name(), None
+
+
+def addon_spec_for_profile(prof_name: str) -> tuple:
+    """Return (src_cpp, build_addon, src_fx, addon_filename, fx_filename)."""
+    if prof_name == 'df_ue4':
+        return SRC_DF_ADDON_CPP, BUILD_DF_ADDON, SRC_DF_FX, 'DfLive.addon64', 'DfLive.fx'
+    return SRC_ADDON_CPP, BUILD_ADDON, SRC_FX, 'CodLive.addon64', 'CodLive.fx'
+
+
 def detect_game_dir() -> str:
     for d in DEFAULT_GAME_DIRS:
-        if d.is_dir() and (d / 'cod.exe').is_file():
+        _, ex = detect_dir_profile(d)
+        if ex:
             return str(d)
     for d in DEFAULT_GAME_DIRS:
         if d.is_dir():
@@ -116,19 +152,59 @@ def detect_game_dir() -> str:
 
 
 def default_capture_dir() -> str:
-    env = os.environ.get('COD_LIVE_CAPTURE_DIR')
-    if env:
-        return env
-    return str(Path.home() / 'Desktop' / 'cod_live_capture')
+    for key in ('DF_LIVE_CAPTURE_DIR', 'COD_LIVE_CAPTURE_DIR'):
+        env = os.environ.get(key)
+        if env:
+            return env
+    return str(Path.home() / 'Desktop' / profiles.get_profile().DEFAULT_CAPTURE_SUBDIR)
 
 
 def find_python() -> str:
     return sys.executable or 'python'
 
 
+def _proc_exe_path(pid: int):
+    """QueryFullProcessImageNameW; ACE 隐藏路径时返回 None."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    buf = ctypes.create_unicode_buffer(32768)
+    size = wintypes.DWORD(32768)
+    ok = k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+    k32.CloseHandle(h)
+    return buf.value if ok else None
+
+
+def running_from_dir(gdir: Path, exe_names: tuple) -> bool:
+    """True only if an exe of exe_names is running FROM gdir (path-verified).
+
+    路径被 ACE 隐藏导致无法校验时保守返回 True(等同旧按名拦截行为)。
+    """
+    pids = find_running_cod_pids()
+    active = {pids.get(name) for name in exe_names if pids.get(name)}
+    if not active:
+        return False
+    gdir = gdir.resolve()
+    for pid in active:
+        exe = _proc_exe_path(int(pid))
+        if exe is None:
+            return True
+        if Path(exe).resolve().parent == gdir:
+            return True
+    return False
+
+
 def find_running_cod_pids() -> dict:
-    """Return {'cod.exe': pid_or_None, 'sp26-cod.exe': pid_or_None} via tasklist."""
-    found = {'cod.exe': None, 'sp26-cod.exe': None}
+    """Return running game PIDs across Delta Force / BHD / COD HQ via tasklist."""
+    found = {
+        'deltaforceclient-win64-shipping.exe': None,
+        'bhdclient-win64-shipping.exe': None,
+        'cod.exe': None,
+        'sp26-cod.exe': None,
+    }
     try:
         creation = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
         out = subprocess.check_output(
@@ -161,7 +237,7 @@ def load_reshade_bytes() -> bytes:
 class F8LauncherApp:
     def __init__(self, root):
         self.root = root
-        self.root.title('COD HQ · F8 全自动一键启动器 (v2.3)')
+        self.root.title('DF UE4 / COD · F8 实时 GBuffer 与性能诊断启动器 (v3.0)')
         self.root.geometry('1020x780')
         self.root.minsize(920, 680)
         self.root.configure(bg=BG)
@@ -215,7 +291,7 @@ class F8LauncherApp:
         # Header
         hdr = tk.Frame(outer, bg=BG)
         hdr.pack(fill='x', pady=(0, 10))
-        tk.Label(hdr, text='COD HQ · F8 全自动一键启动器', bg=BG, fg=FG,
+        tk.Label(hdr, text='DF UE4 / COD · F8 实时 GBuffer 与性能诊断启动器', bg=BG, fg=FG,
                  font=('Microsoft YaHei UI', 15, 'bold')).pack(side='left')
         self.game_badge = tk.Label(
             hdr, text='● 游戏未运行', bg=CARD_ALT, fg=MUTED,
@@ -381,8 +457,10 @@ class F8LauncherApp:
     def refresh_step_preview(self):
         """Read-only preflight inspection of all 7 steps (shows what will be auto-healed)."""
         gdir = Path(self.game_dir_var.get())
+        prof_name, exe_found = detect_dir_profile(gdir)
+        src_cpp, build_addon, src_fx, addon_fn, fx_fn = addon_spec_for_profile(prof_name)
         # 1. Game dir & Watchdog
-        g_ok = gdir.is_dir() and (gdir / 'cod.exe').is_file()
+        g_ok = gdir.is_dir() and bool(exe_found)
         w_ok = True
         try:
             import watchdog as guard
@@ -390,17 +468,17 @@ class F8LauncherApp:
         except BaseException:
             w_ok = False
         if g_ok and w_ok:
-            self._set_step('env', '✓ 已就绪', 'ok')
+            self._set_step('env', f'✓ {exe_found}', 'ok')
         elif not g_ok:
-            self._set_step('env', '✗ 未找到 cod.exe', 'err')
+            self._set_step('env', '✗ 未找到游戏主程序', 'err')
         else:
             self._set_step('env', '⚠ Watchdog 锁定', 'warn')
 
         # 2. Build check
-        need_build = (not BUILD_ADDON.is_file()) or (
-            SRC_ADDON_CPP.is_file() and BUILD_ADDON.stat().st_mtime < SRC_ADDON_CPP.stat().st_mtime
+        need_build = (not build_addon.is_file()) or (
+            src_cpp.is_file() and build_addon.stat().st_mtime < src_cpp.stat().st_mtime
         )
-        self._set_step('build', '⚠ 将自动编译' if need_build else '✓ 已是最新', 'warn' if need_build else 'ok')
+        self._set_step('build', '⚠ 将自动编译' if need_build else f'✓ {addon_fn}', 'warn' if need_build else 'ok')
 
         # 3. ReShade dxgi.dll + ReShade.ini
         dxgi_ok = gdir.is_dir() and (gdir / 'dxgi.dll').is_file()
@@ -410,13 +488,13 @@ class F8LauncherApp:
         else:
             self._set_step('reshade', '⚠ 缺失(将自动补齐)', 'warn')
 
-        # 4. CodLive.addon64 + CodLive.fx
-        dep_a = gdir / 'CodLive.addon64'
-        dep_f = gdir / 'CodLive.fx'
+        # 4. Addon + FX
+        dep_a = gdir / addon_fn
+        dep_f = gdir / fx_fn
         addon_synced = (
-            dep_a.is_file() and dep_f.is_file() and BUILD_ADDON.is_file()
-            and sha256_file(dep_a) == sha256_file(BUILD_ADDON)
-            and sha256_file(dep_f) == sha256_file(SRC_FX)
+            dep_a.is_file() and dep_f.is_file() and build_addon.is_file()
+            and sha256_file(dep_a) == sha256_file(build_addon)
+            and sha256_file(dep_f) == sha256_file(src_fx)
         )
         self._set_step('addon', '✓ 已同步' if addon_synced else '⚠ 将自动同步', 'ok' if addon_synced else 'warn')
 
@@ -429,12 +507,16 @@ class F8LauncherApp:
 
         # 7. Game
         pids = find_running_cod_pids()
-        if pids['sp26-cod.exe']:
+        if pids['deltaforceclient-win64-shipping.exe']:
+            self._set_step('game', f"✓ DF PID {pids['deltaforceclient-win64-shipping.exe']}", 'ok')
+        elif pids['bhdclient-win64-shipping.exe']:
+            self._set_step('game', f"✓ BHD PID {pids['bhdclient-win64-shipping.exe']}", 'ok')
+        elif pids['sp26-cod.exe']:
             self._set_step('game', f"✓ 渲染器 PID {pids['sp26-cod.exe']}", 'ok')
         elif pids['cod.exe']:
             self._set_step('game', f"✓ HQ PID {pids['cod.exe']}", 'ok')
         else:
-            self._set_step('game', '待拉起 Steam', 'muted')
+            self._set_step('game', '待启动游戏', 'muted')
 
     def _spawn(self, name, args, env=None):
         full_env = os.environ.copy()
@@ -493,9 +575,11 @@ class F8LauncherApp:
             try:
                 # Step 1: Game dir & Watchdog
                 self._set_step('env', '检测中...', 'run')
-                if not (gdir.is_dir() and (gdir / 'cod.exe').is_file()):
-                    self._set_step('env', '✗ 未找到 cod.exe', 'err')
-                    self._log('AUTO', f'终止：游戏目录无效或未找到 cod.exe：{gdir}')
+                prof_name, exe_found = detect_dir_profile(gdir)
+                src_cpp, build_addon, src_fx, addon_fn, fx_fn = addon_spec_for_profile(prof_name)
+                if not (gdir.is_dir() and exe_found):
+                    self._set_step('env', '✗ 未找到目标主程序', 'err')
+                    self._log('AUTO', f'终止：游戏目录无效或未找到目标可执行文件：{gdir}')
                     return
                 try:
                     import watchdog as guard
@@ -504,72 +588,115 @@ class F8LauncherApp:
                     self._set_step('env', '✗ Watchdog 拦截', 'err')
                     self._log('AUTO', f'终止：Watchdog 锁触发：{exc}')
                     return
-                self._set_step('env', '✓ 通过', 'ok')
-                self._log('AUTO', f'Step 1 通过：游戏目录 {gdir}')
+                self._set_step('env', f'✓ {prof_name}', 'ok')
+                self._log('AUTO', f'Step 1 通过：游戏目录 {gdir} ({exe_found}, profile={prof_name})')
 
-                # Step 2: Build CodLive.addon64 if missing or outdated
+                # Step 2: Build Addon if missing or outdated
                 self._set_step('build', '检测中...', 'run')
-                need_build = (not BUILD_ADDON.is_file()) or (
-                    SRC_ADDON_CPP.is_file() and BUILD_ADDON.stat().st_mtime < SRC_ADDON_CPP.stat().st_mtime
+                need_build = (not build_addon.is_file()) or (
+                    src_cpp.is_file() and build_addon.stat().st_mtime < src_cpp.stat().st_mtime
                 )
                 if need_build:
                     self._set_step('build', '正在自动编译...', 'run')
-                    self._log('AUTO', 'Step 2：检测到 CodLive.addon64 缺失或源码已更新，开始自动编译...')
+                    self._log('AUTO', f'Step 2：检测到 {addon_fn} 缺失或源码已更新，开始自动编译...')
                     rc = self._run_sync_cmd('BUILD', ['cmd', '/c', 'build_cod_live_addon.cmd'])
-                    if rc != 0 or not BUILD_ADDON.is_file():
+                    if rc != 0 or not build_addon.is_file():
                         self._set_step('build', '✗ 编译失败', 'err')
                         self._log('AUTO', f'终止：编译失败 (rc={rc})')
                         return
                     self._set_step('build', '✓ 已自动编译', 'ok')
                 else:
                     self._set_step('build', '✓ 已是最新', 'ok')
-                    self._log('AUTO', 'Step 2 通过：CodLive.addon64 已是最新')
+                    self._log('AUTO', f'Step 2 通过：{addon_fn} 已是最新')
 
-                # Check if game is already running before touching DLLs
-                running_pids = find_running_cod_pids()
-                game_is_up = bool(running_pids['cod.exe'] or running_pids['sp26-cod.exe'])
-
-                # Step 3: Auto-install ReShade dxgi.dll + ReShade.ini if missing
-                self._set_step('reshade', '检测中...', 'run')
-                dxgi_dst = gdir / 'dxgi.dll'
-                ini_dst = gdir / 'ReShade.ini'
-                installed_rs = False
-                if not dxgi_dst.is_file():
-                    if game_is_up:
-                        self._set_step('reshade', '✗ 需先关闭游戏', 'err')
-                        self._log('AUTO', '终止：游戏正在运行且缺失 dxgi.dll，请先关闭游戏再补齐安装')
+                # Step 2b: Build DF stage-1 bootstrap hook if missing or outdated
+                hook_need_build = (not BUILD_HOOK_DLL.is_file()) or (
+                    SRC_HOOK_CPP.is_file() and BUILD_HOOK_DLL.stat().st_mtime < SRC_HOOK_CPP.stat().st_mtime
+                )
+                if prof_name == 'df_ue4' and hook_need_build:
+                    self._log('AUTO', 'Step 2b：DfBootstrapHook64.dll 缺失或源码已更新，开始自动编译...')
+                    rc = self._run_sync_cmd('BUILD', ['cmd', '/c', 'build_df_bootstrap_hook.cmd'])
+                    if rc != 0 or not BUILD_HOOK_DLL.is_file():
+                        self._set_step('build', '✗ 钩子编译失败', 'err')
+                        self._log('AUTO', f'终止：DfBootstrapHook64 编译失败 (rc={rc})')
                         return
-                    data = load_reshade_bytes()
-                    dxgi_dst.write_bytes(data)
-                    installed_rs = True
-                    self._log('AUTO', f'Step 3：已自动补齐 ReShade 6.9.1 -> {dxgi_dst} ({len(data)//1024} KB)')
-                if not ini_dst.is_file():
-                    ini_dst.write_text(RESHADE_INI_TEMPLATE, encoding='utf-8')
-                    installed_rs = True
-                    self._log('AUTO', f'Step 3：已自动生成 ReShade.ini -> {ini_dst}')
+                    self._log('AUTO', 'Step 2b 通过：DfBootstrapHook64.dll 已就绪')
+
+                # Check if target game is already running FROM this dir before touching DLLs
+                game_is_up = running_from_dir(gdir, DF_EXES if prof_name == 'df_ue4' else COD_EXES)
+
+                # Step 3: ReShade deployment
+                self._set_step('reshade', '检测中...', 'run')
+                installed_rs = False
+                ini_dst = gdir / 'ReShade.ini'
+                if prof_name == 'df_ue4':
+                    # DF(ACE 保护) 双阶段注入: ReShade64.dll 由 DfBootstrapHook64 在 stage-2
+                    # 出生时经创建者原生句柄注入; Win64 只需 ReShade.ini([ADDON] AddonPath=.)
+                    # + DfLive 件. 不部署 dxgi/d3d12/d3d11 代理(ACE 拒绝加载).
+                    for proxy in ('dxgi.dll', 'd3d12.dll', 'd3d11.dll'):
+                        p = gdir / proxy
+                        if p.is_file():
+                            if game_is_up:
+                                self._log('AUTO', f'提示：游戏运行中，跳过移除旧代理 {proxy}')
+                                continue
+                            p.unlink()
+                            installed_rs = True
+                            self._log('AUTO', f'Step 3：移除失效代理 {proxy}（DF 走双阶段注入链路）')
+                    if not ini_dst.is_file():
+                        if game_is_up:
+                            self._set_step('reshade', '✗ 需先关闭游戏', 'err')
+                            self._log('AUTO', '终止：游戏正在运行且缺失 ReShade.ini，请先关闭游戏再补齐')
+                            return
+                        ini_dst.write_text(RESHADE_INI_DF_TEMPLATE, encoding='utf-8')
+                        installed_rs = True
+                        self._log('AUTO', f'Step 3：已写入 DF ReShade.ini([ADDON] AddonPath=.) -> {ini_dst}')
+                else:
+                    dxgi_dst = gdir / 'dxgi.dll'
+                    if not dxgi_dst.is_file():
+                        if game_is_up:
+                            self._set_step('reshade', '✗ 需先关闭游戏', 'err')
+                            self._log('AUTO', '终止：游戏正在运行且缺失 dxgi.dll，请先关闭游戏再补齐安装')
+                            return
+                        data = load_reshade_bytes()
+                        dxgi_dst.write_bytes(data)
+                        installed_rs = True
+                        self._log('AUTO', f'Step 3：已自动补齐 ReShade 6.9.1 -> {dxgi_dst} ({len(data)//1024} KB)')
+                    if not ini_dst.is_file():
+                        ini_dst.write_text(RESHADE_INI_TEMPLATE, encoding='utf-8')
+                        installed_rs = True
+                        self._log('AUTO', f'Step 3：已自动生成 ReShade.ini -> {ini_dst}')
                 self._set_step('reshade', '✓ 已自动补齐' if installed_rs else '✓ 已安装', 'ok')
 
-                # Step 4: Auto-sync CodLive.addon64 + CodLive.fx
+                # Step 4: Auto-sync Addon + FX
                 self._set_step('addon', '检测中...', 'run')
-                addon_dst = gdir / 'CodLive.addon64'
-                fx_dst = gdir / 'CodLive.fx'
+                addon_dst = gdir / addon_fn
+                fx_dst = gdir / fx_fn
                 synced = False
-                if (not addon_dst.is_file()) or (sha256_file(addon_dst) != sha256_file(BUILD_ADDON)):
+                if (not addon_dst.is_file()) or (sha256_file(addon_dst) != sha256_file(build_addon)):
                     if game_is_up:
-                        self._log('AUTO', '提示：游戏正在运行，跳过覆盖占用中的 CodLive.addon64')
+                        self._log('AUTO', f'提示：游戏正在运行，跳过覆盖占用中的 {addon_fn}')
                     else:
-                        shutil.copy2(BUILD_ADDON, addon_dst)
+                        shutil.copy2(build_addon, addon_dst)
                         synced = True
-                        self._log('AUTO', f'Step 4：已自动同步 CodLive.addon64 -> {addon_dst}')
-                if (not fx_dst.is_file()) or (sha256_file(fx_dst) != sha256_file(SRC_FX)):
-                    shutil.copy2(SRC_FX, fx_dst)
+                        self._log('AUTO', f'Step 4：已自动同步 {addon_fn} -> {addon_dst}')
+                if (not fx_dst.is_file()) or (sha256_file(fx_dst) != sha256_file(src_fx)):
+                    shutil.copy2(src_fx, fx_dst)
                     synced = True
-                    self._log('AUTO', f'Step 4：已自动同步 CodLive.fx -> {fx_dst}')
+                    self._log('AUTO', f'Step 4：已自动同步 {fx_fn} -> {fx_dst}')
                 self._set_step('addon', '✓ 已自动同步' if synced else '✓ 已同步', 'ok')
 
                 # Step 5: Prepare capture dir & clean stale services
                 self._set_step('prep', '准备中...', 'run')
                 cap_dir.mkdir(parents=True, exist_ok=True)
+                if prof_name == 'df_ue4':
+                    STAGE1_DIR.mkdir(parents=True, exist_ok=True)
+                    if (not STAGE1_HOOK_DLL.is_file()) or (
+                            BUILD_HOOK_DLL.is_file() and
+                            STAGE1_HOOK_DLL.stat().st_mtime < BUILD_HOOK_DLL.stat().st_mtime):
+                        shutil.copy2(BUILD_HOOK_DLL, STAGE1_HOOK_DLL)
+                    if not STAGE1_RESHADE_DLL.is_file():
+                        STAGE1_RESHADE_DLL.write_bytes(load_reshade_bytes())
+                    self._log('AUTO', f'Step 5：stage1 注入目录就绪 {STAGE1_DIR}')
                 if self.running:
                     self.stop_stack()
                 killed = process_singleton.kill_matching_scripts(
@@ -583,13 +710,19 @@ class F8LauncherApp:
                 # Step 6: Start F8 3-process preview stack
                 self._set_step('stack', '启动中...', 'run')
                 py = find_python()
-                env = {'COD_LIVE_CAPTURE_DIR': str(cap_dir)}
+                env = {
+                    'F8_PROFILE': prof_name,
+                    'DF_LIVE_CAPTURE_DIR': str(cap_dir),
+                    'COD_LIVE_CAPTURE_DIR': str(cap_dir),
+                }
                 self._spawn('WORKER', [py, '-u', 'live_buffers_worker.py'], env=env)
                 self._spawn('HOST', [py, '-u', 'cod_live_host.py', '--light', '--fps', fps_val], env=env)
                 ov_args = [py, '-u', 'cod_overlay.py', '--check-key', check_key_val]
                 if start_hidden_val:
                     ov_args.append('--hidden')
                 self._spawn('OVERLAY', ov_args, env=env)
+                if prof_name == 'df_ue4':
+                    self._spawn('WATCHER', [py, '-u', 'tools/df_inject_watch.py'], env=env)
                 time.sleep(1.0)
                 dead = [k for k, p in self.procs.items() if p.poll() is not None]
                 if dead:
@@ -602,7 +735,7 @@ class F8LauncherApp:
                 self._set_step('stack', '✓ 三件套已启动', 'ok')
                 self._log('AUTO', 'Step 6 通过：WORKER + HOST + OVERLAY 全部健康运行')
 
-                # Step 7: Launch Steam COD HQ (Steam-Cod explorer URI pattern)
+                # Step 7: Track or launch target game
                 self._set_step('game', '检测游戏...', 'run')
                 if not do_launch:
                     self._set_step('game', '✓ 已跳过拉起', 'ok')
@@ -610,16 +743,26 @@ class F8LauncherApp:
                     return
 
                 running_pids = find_running_cod_pids()
-                if running_pids['sp26-cod.exe'] or running_pids['cod.exe']:
-                    pid = running_pids['sp26-cod.exe'] or running_pids['cod.exe']
-                    self._set_step('game', f'✓ 已运行 PID {pid}', 'ok')
-                    self._log('AUTO', f'Step 7：检测到游戏已在运行 (PID={pid})，切回游戏按 F8 即可呼出面板！')
+                if prof_name == 'df_ue4':
+                    df_pid = running_pids['deltaforceclient-win64-shipping.exe'] or running_pids['bhdclient-win64-shipping.exe']
+                    if df_pid:
+                        self._set_step('game', f'✓ 已运行 PID {df_pid}', 'ok')
+                        self._log('AUTO', f'Step 7：检测到三角洲行动已在运行 (PID={df_pid})，切回游戏按 F8 即可呼出面板！')
+                    else:
+                        self._set_step('game', '✓ 就绪(请从WeGame启动)', 'ok')
+                        self._log('AUTO', f'Step 7：请通过 WeGame 启动三角洲行动（{gdir / exe_found}）；stage-1 注入守望已就绪，'
+                                          f'将自动注入 DfBootstrapHook64 并在 stage-2 出生时挂起注入 ReShade64，'
+                                          f'进入场景后按 F8 呼出 16 路 UE4 GBuffer 面板！')
                 else:
-                    self._log('AUTO', 'Step 7：正在通过 explorer.exe 唤起 Steam 启动 COD HQ (AppID 1938090)...')
-                    # Same elevation-safe pattern as GraphicsDebugger-Steam-Cod/tools/run-steam-cod.bat
-                    subprocess.Popen(['explorer.exe', 'steam://rungameid/1938090'])
-                    self._set_step('game', '✓ 已唤起 Steam', 'ok')
-                    self._log('AUTO', '全部步骤完成！等待游戏进入场景后按 F8 呼出 7 路真实渲染缓冲面板。')
+                    if running_pids['sp26-cod.exe'] or running_pids['cod.exe']:
+                        pid = running_pids['sp26-cod.exe'] or running_pids['cod.exe']
+                        self._set_step('game', f'✓ 已运行 PID {pid}', 'ok')
+                        self._log('AUTO', f'Step 7：检测到游戏已在运行 (PID={pid})，切回游戏按 F8 即可呼出面板！')
+                    else:
+                        self._log('AUTO', 'Step 7：正在通过 explorer.exe 唤起 Steam 启动 COD HQ (AppID 1938090)...')
+                        subprocess.Popen(['explorer.exe', 'steam://rungameid/1938090'])
+                        self._set_step('game', '✓ 已唤起 Steam', 'ok')
+                        self._log('AUTO', '全部步骤完成！等待游戏进入场景后按 F8 呼出实时渲染缓冲面板。')
             except Exception as exc:
                 self._log('AUTO', f'流水线异常：{exc}')
             finally:
@@ -648,7 +791,7 @@ class F8LauncherApp:
                 self._log(name, f'停止异常: {exc}')
         self.procs.clear()
         process_singleton.kill_matching_scripts(
-            ['live_buffers_worker.py', 'cod_live_host.py', 'cod_overlay.py']
+            ['live_buffers_worker.py', 'cod_live_host.py', 'cod_overlay.py', 'df_inject_watch.py']
         )
         self.running = False
         self._post_ui(lambda: self.svc_badge.configure(text='● 服务已停止', fg=MUTED))
@@ -662,13 +805,15 @@ class F8LauncherApp:
             return False
         if not silent:
             pids = find_running_cod_pids()
-            if pids['cod.exe'] or pids['sp26-cod.exe']:
-                messagebox.showwarning('无法还原', '检测到游戏正在运行，请先关闭游戏后再还原目录。')
+            if any(pids.values()):
+                messagebox.showwarning('无法还原', '检测到目标游戏正在运行，请先关闭游戏后再还原目录。')
                 return False
-            if not messagebox.askyesno('确认还原', f'将从以下目录移除 dxgi.dll、ReShade.ini、CodLive.addon64、CodLive.fx：\n{gdir}\n\n确认继续？'):
+            if not messagebox.askyesno('确认还原', f'将从以下目录移除 dxgi.dll、ReShade.ini、DfLive/CodLive Addon 与日志：\n{gdir}\n\n确认继续？'):
                 return False
         removed = []
-        for fn in ('dxgi.dll', 'ReShade.ini', 'CodLive.addon64', 'CodLive.fx', 'ReShade.log', 'cod_live_addon.log'):
+        for fn in ('dxgi.dll', 'd3d12.dll', 'd3d11.dll', 'ReShade64.dll', 'ReShade.ini',
+                   'DfLive.addon64', 'DfLive.fx', 'df_live_addon.log',
+                   'CodLive.addon64', 'CodLive.fx', 'ReShade.log', 'cod_live_addon.log'):
             p = gdir / fn
             if p.is_file():
                 try:
@@ -773,12 +918,16 @@ class F8LauncherApp:
             self.running = False
             self.svc_badge.configure(text='● 服务已退出', fg=GOLD)
 
-        # Periodically track cod.exe / sp26-cod.exe heartbeat (every 2.5s)
+        # Periodically track target game heartbeat (every 2.5s)
         now = time.monotonic()
         if now - self._last_proc_poll >= 2.5:
             self._last_proc_poll = now
             pids = find_running_cod_pids()
-            if pids['sp26-cod.exe']:
+            if pids['deltaforceclient-win64-shipping.exe']:
+                self.game_badge.configure(text=f"● DeltaForce (PID {pids['deltaforceclient-win64-shipping.exe']})", fg=MINT)
+            elif pids['bhdclient-win64-shipping.exe']:
+                self.game_badge.configure(text=f"● BHD UE5 (PID {pids['bhdclient-win64-shipping.exe']})", fg=MINT)
+            elif pids['sp26-cod.exe']:
                 self.game_badge.configure(text=f"● sp26-cod.exe (PID {pids['sp26-cod.exe']})", fg=MINT)
             elif pids['cod.exe']:
                 self.game_badge.configure(text=f"● cod.exe (PID {pids['cod.exe']})", fg=GOLD)
